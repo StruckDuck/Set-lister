@@ -138,6 +138,7 @@
   <span class="hint">Drag the background to pan. Pause a card under another to stack it.</span>
   <div class="right">
     <span id="counter"></span>
+    <button id="importBtn">Import workspace</button>
     <button id="exportBtn" style="display:none">Export</button>
   </div>
 </div>
@@ -747,6 +748,56 @@
       items: chain.slice(1)
     };
   }
+
+  var hintEl = document.querySelector(".hint");
+  var hintText = hintEl.textContent;
+  function flash(msg) {
+    hintEl.textContent = msg;
+    clearTimeout(flash._t);
+    flash._t = setTimeout(function () { hintEl.textContent = hintText; }, 4000);
+  }
+
+  function parseSaved(text) {
+    text = text.trim();
+    var obj;
+    if (text.charAt(0) === "{") {
+      obj = JSON.parse(text);
+    } else {
+      var d = new DOMParser().parseFromString(text, "text/html");
+      var sd = d.getElementById("seed");
+      if (!sd || !sd.textContent.trim()) return null;
+      obj = JSON.parse(sd.textContent);
+    }
+    if (!obj || !Array.isArray(obj.cards)) return null;
+    obj.cards = obj.cards.filter(function (c) { return c && c.id && typeof c.x === "number" && typeof c.y === "number"; });
+    return obj;
+  }
+
+  var importInput = document.createElement("input");
+  importInput.type = "file";
+  importInput.accept = ".html,.htm,.json,text/html,application/json";
+  document.getElementById("importBtn").addEventListener("click", function () { importInput.click(); });
+  importInput.addEventListener("change", async function () {
+    var file = importInput.files && importInput.files[0];
+    importInput.value = "";
+    if (!file) return;
+    try {
+      var obj = parseSaved(await file.text());
+      if (!obj) { flash("No saved workspace found in that file."); return; }
+      Object.keys(els).forEach(function (id) { els[id].remove(); });
+      els = {};
+      cards = obj.cards;
+      topZ = 1;
+      cards.forEach(render);
+      layout();
+      viewport.scrollLeft = obj.scrollX || 0;
+      viewport.scrollTop = obj.scrollY || 0;
+      save();
+      flash("Workspace imported (" + cards.length + " cards).");
+    } catch (e) {
+      flash("Couldn't read that file.");
+    }
+  });
 
   var modal = document.getElementById("modal");
   var pickBox = document.getElementById("pickList");
