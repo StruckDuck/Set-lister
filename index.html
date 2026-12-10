@@ -112,7 +112,7 @@
   #dropIndicator.armed { background: var(--powder-blush); border: 1px solid var(--taupe); box-shadow: 0 0 0 4px rgba(224,175,160,.55); height: 8px; margin-top: -4px; }
 
   #modal { position: fixed; inset: 0; z-index: 200000; background: rgba(70,63,58,.6); display: flex; align-items: center; justify-content: center; }
-  #modal[hidden] { display: none; }
+  #modal[hidden], #scopeSet[hidden] { display: none; }
   #modal .box {
     background: var(--parchment); color: var(--taupe); border-radius: 10px; padding: 20px 22px;
     width: 380px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); overflow: auto;
@@ -139,7 +139,7 @@
   <div class="right">
     <span id="counter"></span>
     <button id="importBtn">Import workspace</button>
-    <button id="exportBtn" style="display:none">Export</button>
+    <button id="exportBtn">Export</button>
   </div>
 </div>
 
@@ -154,8 +154,9 @@
       <legend>Format</legend>
       <label><input type="radio" name="fmt" value="pdf" checked> PDF (one file, letter pages)</label>
       <label><input type="radio" name="fmt" value="jpg"> JPG (one 9:16 vertical image per list)</label>
+      <label><input type="radio" name="fmt" value="ws"> Workspace file (everything, to import on another device)</label>
     </fieldset>
-    <fieldset>
+    <fieldset id="scopeSet">
       <legend>Lists</legend>
       <label><input type="radio" name="scope" value="all" checked> All lists</label>
       <label><input type="radio" name="scope" value="pick"> Choose lists</label>
@@ -277,7 +278,6 @@
     var normal = cards.filter(function (c) { return !c.special; });
     var inLists = normal.filter(function (c) { return c.above || nextOf(c); }).length;
     counterEl.textContent = normal.length + (normal.length === 1 ? " card, " : " cards, ") + inLists + " in lists";
-    exportBtn.style.display = getLists().length ? "" : "none";
   }
 
   /* ---------- stacking while dragging ---------- */
@@ -775,7 +775,6 @@
 
   var importInput = document.createElement("input");
   importInput.type = "file";
-  importInput.accept = ".html,.htm,.json,text/html,application/json";
   document.getElementById("importBtn").addEventListener("click", function () { importInput.click(); });
   importInput.addEventListener("change", async function () {
     var file = importInput.files && importInput.files[0];
@@ -808,7 +807,13 @@
 
   exportBtn.addEventListener("click", function () {
     currentLists = getLists();
-    if (!currentLists.length) return;
+    var hasLists = currentLists.length > 0;
+    Array.prototype.forEach.call(document.querySelectorAll('input[name="fmt"]'), function (r) {
+      if (r.value !== "ws") r.disabled = !hasLists;
+    });
+    if (!hasLists) document.querySelector('input[name="fmt"][value="ws"]').checked = true;
+    else if (radioVal("fmt") === "ws") document.querySelector('input[name="fmt"][value="pdf"]').checked = true;
+    syncScope();
     pickBox.innerHTML = "";
     currentLists.forEach(function (chain, i) {
       var lab = document.createElement("label");
@@ -822,8 +827,15 @@
       pickBox.appendChild(lab);
     });
     errEl.textContent = "";
-    pickBox.hidden = radioVal("scope") !== "pick";
     modal.hidden = false;
+  });
+
+  function syncScope() {
+    document.getElementById("scopeSet").hidden = radioVal("fmt") === "ws";
+    pickBox.hidden = radioVal("scope") !== "pick";
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('input[name="fmt"]'), function (r) {
+    r.addEventListener("change", function () { syncScope(); errEl.textContent = ""; });
   });
 
   Array.prototype.forEach.call(document.querySelectorAll('input[name="scope"]'), function (r) {
@@ -833,6 +845,11 @@
   modal.addEventListener("pointerdown", function (e) { if (e.target === modal) modal.hidden = true; });
 
   document.getElementById("doExport").addEventListener("click", async function () {
+    if (radioVal("fmt") === "ws") {
+      download(new Blob([stateJson()], { type: "application/json" }), "Workspace " + new Date().toISOString().slice(0, 10) + ".json");
+      modal.hidden = true;
+      return;
+    }
     var chosen = currentLists;
     if (radioVal("scope") === "pick") {
       chosen = [];
