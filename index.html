@@ -1,0 +1,1509 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+    <script>
+      (function() {
+        // Capture host references before any artifact code runs: Window.parent
+        // is [Replaceable] (a top-level `var parent` in artifact code would
+        // replace the accessor with a data property), and a top-level
+        // `const crypto` would shadow the global — either would otherwise
+        // silently break the bridge for artifacts that worked before.
+        const realParent = window.parent;
+        const downloadTarget = '/';
+        const cryptoObj = window.crypto;
+        const RealURL = URL;
+        const realDecodeURIComponent = decodeURIComponent;
+        const RealTextEncoder = TextEncoder;
+        const realAtob = atob;
+        const realHistory = window.history;
+        const RealHashChangeEvent = window.HashChangeEvent;
+        const realDispatchEvent = window.dispatchEvent.bind(window);
+        // html-to-image is only used by takeScreenshot: fetched on first use, not as a
+        // parser-blocking tag. Native fetch, captured before the proxy override below.
+        const realFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+        const HTML_TO_IMAGE_SRC = "https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js";
+        const HTML_TO_IMAGE_INTEGRITY = "sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==";
+        let htmlToImageLoad = null;
+        const loadHtmlToImage = () => {
+          if (!htmlToImageLoad) {
+            htmlToImageLoad = (realFetch
+              ? realFetch(HTML_TO_IMAGE_SRC, { integrity: HTML_TO_IMAGE_INTEGRITY, credentials: 'omit', referrerPolicy: 'no-referrer' })
+              : Promise.reject(new Error('fetch unavailable'))
+            )
+              .then((res) => {
+                if (!res.ok) throw new Error('html-to-image failed to load (' + res.status + ')');
+                return res.text();
+              })
+              .then((source) => {
+                // UMD bundle: hide the artifact's AMD/CommonJS globals so it takes the
+                // window-global branch; inline script text runs synchronously on insert.
+                const hidden = ['define', 'module', 'exports'].map((k) => {
+                  const entry = { k, own: Object.prototype.hasOwnProperty.call(window, k), v: window[k] };
+                  try { window[k] = undefined; } catch (e) {}
+                  return entry;
+                });
+                try {
+                  const el = document.createElement('script');
+                  el.text = source;
+                  (document.head || document.documentElement).appendChild(el);
+                } finally {
+                  hidden.forEach(({ k, own, v }) => {
+                    try { if (own) { window[k] = v; } else { delete window[k]; } } catch (e) {}
+                  });
+                }
+                if (!window.htmlToImage) throw new Error('html-to-image unavailable after load');
+                return window.htmlToImage;
+              });
+            // A failed load may be transient; let the next screenshot retry.
+            htmlToImageLoad.catch(() => { htmlToImageLoad = null; });
+          }
+          return htmlToImageLoad;
+        };
+        // crypto.randomUUID exists only in Secure Contexts; fall back to a
+        // unique non-crypto id elsewhere (http://LAN-IP dev flows) —
+        // uniqueness is what the bridge needs, unpredictability is
+        // defense-in-depth on top of the source guards.
+        const newRequestId =
+          cryptoObj && typeof cryptoObj.randomUUID === "function"
+            ? function () { return cryptoObj.randomUUID(); }
+            : function () { return Date.now() + "-" + Math.random(); };
+
+        // Bridge request ids are crypto-random (not sequential) so they
+        // cannot be predicted by other frames in the tab.
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        // storage.get and .list calls not yet answered, read by the parent at this frame's 'load' (an answer may restyle the page); counted
+        // here, not there, because WebKit can run this frame's 'load' in the parent before a message posted while parsing has arrived.
+        let storageReadsOut = 0;
+        try { Object.defineProperty(window, '__storageReadsOut', { configurable: true, get: () => storageReadsOut }); } catch (e) {}
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+              storageReadsOut += 1;
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = newRequestId();
+              callbacksMap.set(id, { resolve, reject });
+              realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+              storageReadsOut += 1;
+            });
+          }
+        };
+
+        // Same as installObjectUrlProxy in @ant/chat's sandboxObjectUrlProxy.ts, which gives the reasons; change both together.
+        const blobsByUrl = new Map();
+        const realCreateObjectURL = URL.createObjectURL;
+        const realRevokeObjectURL = URL.revokeObjectURL;
+        const hasNoOrigin = window.origin === "null";
+        URL.createObjectURL = (blob) => {
+          const type = String(blob?.type);
+          const url = !hasNoOrigin && /^image[/](png|jpe?g|gif|webp|avif|bmp|hei[cf])$/.test(type)
+            ? realCreateObjectURL(blob.slice(0, blob.size, type))
+            : `blob-request://blob-${Date.now()}-${Math.random()}`;
+          blobsByUrl.set(url, blob);
+          return url;
+        };
+        URL.revokeObjectURL = (url) => {
+          setTimeout(() => blobsByUrl.delete(url));
+          realRevokeObjectURL(url);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = newRequestId();
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Null-body statuses: Response(stream, {status: 204}) throws
+                // per the Fetch spec, which would escape this resolver and
+                // hang the artifact's await forever.
+                if (response.status === 204 || response.status === 205 || response.status === 304) {
+                  try {
+                    resolve(new Response(null, {
+                      status: response.status,
+                      statusText: response.statusText,
+                      headers: response.headers
+                    }));
+                  } catch (err) {
+                    // Invalid statusText/header bytes can throw here too.
+                    reject(new TypeError(
+                      'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                    ));
+                  }
+                  return;
+                }
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream. Response()
+                // requires status in [200, 599]; an opaque/no-cors fetch
+                // forwards status 0, which would throw here and escape the
+                // resolver, hanging the artifact's await. Surface it as a
+                // network-error-shaped rejection instead.
+                try {
+                  resolve(new Response(stream, {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: response.headers
+                  }));
+                } catch (err) {
+                  streamControllers.delete(channelId);
+                  reject(new TypeError(
+                    'Bridge fetch: unconstructable response (status ' + response.status + ')'
+                  ));
+                }
+              },
+              reject,
+              channelId
+            });
+            
+            realParent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          // Only the embedding parent may drive the bridge — sibling and
+          // nested frames can also postMessage into this window.
+          if (event.source !== realParent) return;
+          if (event.data.type === 'takeScreenshot') {
+            // Echo the request's nonce so the requester can correlate the
+            // reply to ITS request — a reply without the expected nonce
+            // (e.g. from a stale pre-remount artifact) is ignored upstream.
+            const screenshotNonce = event.data.nonce;
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures and toPng errors so the parent always
+            // gets a response instead of hanging forever.
+            try {
+              const htmlToImage = await loadHtmlToImage();
+              // Draws only the top, 630/1200 of the width tall, as the link preview is 1200x630. `height` also shortens html-to-image's copy of the root and
+              // what its % min- and max-height resolve against, which moves centred content; `style` undoes that. Keep in step with app/page.tsx.
+              const previewHeight = Math.ceil((rootElement.offsetWidth * 630) / 1200);
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                ...(rootElement.offsetHeight > previewHeight && {
+                  height: previewHeight,
+                  style: { height: window.getComputedStyle(rootElement).height, minHeight: '0', maxHeight: 'none' },
+                }),
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              realParent.postMessage({
+                type: 'screenshotData',
+                nonce: screenshotNonce,
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              realParent.postMessage({
+                type: 'screenshotError',
+                nonce: screenshotNonce,
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(Object.assign(new Error(event.data.error), { code: event.data.code }));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (!callback) return;
+            storageReadsOut -= 1;
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        // An SVG <a> exposes href as an SVGAnimatedString; its baseVal is the attribute
+        // as written, so resolve it against the base URL as the browser does for an HTML <a>.
+        const resolvedHref = (linkEl) => {
+          if (typeof linkEl.href === "string") return linkEl.href;
+          const written = linkEl.href?.baseVal;
+          // A same-document SVG link, such as one that begins an animation, stays with the browser.
+          if (!written || written.trim().startsWith("#")) return "";
+          try {
+            return new RealURL(written, linkEl.baseURI).href;
+          } catch (error) {
+            return written;
+          }
+        };
+
+        // This frame's URL is about:srcdoc, so the browser resolves "#id" against the renderer
+        // page and would load that page in the frame instead of scrolling.
+        const sameDocumentFragment = (linkEl) => {
+          const written = linkEl.getAttribute("href")?.trim();
+          if (!written?.startsWith("#") || document.querySelector("base[href]")) return null;
+          return written.slice(1);
+        };
+
+        // Same as focusFragmentTarget in app/page.tsx; change both together.
+        const focusFragmentTarget = (target, focusVisible) => {
+          if (!document.hasFocus() || target === document.body) return;
+          target.focus({ preventScroll: true, focusVisible });
+          if (document.activeElement === target || target.hasAttribute("tabindex")) return;
+          const takeBack = () => {
+            if (document.activeElement === target) return;
+            target.removeAttribute("tabindex");
+            target.removeEventListener("blur", takeBack);
+          };
+          target.setAttribute("tabindex", "-1");
+          target.addEventListener("blur", takeBack);
+          target.focus({ preventScroll: true, focusVisible });
+          takeBack();
+        };
+
+        // Not location.replace: a navigation also scrolls and moves focus. replaceState fires no hashchange, so the page is told here.
+        const moveAddress = (fragment) => {
+          const oldURL = window.location.href;
+          const newURL = new RealURL("#" + fragment, oldURL).href;
+          if (newURL === oldURL) return;
+          try {
+            realHistory.replaceState(realHistory.state, "", newURL);
+          } catch (error) {
+            // Safari and Firefox throw when it is called too often.
+            return;
+          }
+          setTimeout(() => realDispatchEvent(new RealHashChangeEvent("hashchange", { oldURL, newURL })));
+        };
+
+        const scrollToFragment = (fragment, linkEl) => {
+          let decoded = fragment;
+          try {
+            decoded = realDecodeURIComponent(fragment);
+          } catch (error) {}
+          let target = document.getElementById(fragment) ?? document.getElementById(decoded);
+          for (const named of target ? [] : document.getElementsByName(decoded)) {
+            if (named.localName === "a") {
+              target = named;
+              break;
+            }
+          }
+          if (target) {
+            target.scrollIntoView();
+            focusFragmentTarget(target, linkEl.matches(":focus-visible"));
+          } else if (decoded.toLowerCase() === "top") {
+            window.scrollTo(0, 0);
+          } else {
+            return false;
+          }
+          return true;
+        };
+
+        // Same decoder as dataUrlFile in app/page.tsx; change both together.
+        const hexPair = /^[0-9a-f]{2}$/i;
+        const dataUrlFile = (href) => {
+          const hash = href.indexOf("#");
+          const url = hash === -1 ? href : href.slice(0, hash);
+          const comma = url.indexOf(",");
+          if (comma === -1) return null;
+          const header = url.slice(0, comma);
+          const payload = url.slice(comma + 1);
+          const mimeMatch = header.match(/data:([^;]+)/);
+          const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+          const declaredBase64 = header
+            .split(";")
+            .slice(1)
+            .some((param) => param.trim().toLowerCase() === "base64");
+          const type = mimeMatch ? mimeMatch[1].trim().toLowerCase() : "";
+          const binaryType = type !== "" && !type.startsWith("text/");
+          if (declaredBase64 || (binaryType && !payload.includes("%"))) {
+            let binary = null;
+            try {
+              binary = realAtob(
+                payload.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+              );
+            } catch (error) {
+              if (declaredBase64) return null;
+            }
+            if (binary !== null) {
+              const bytes = new Uint8Array(binary.length);
+              for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+              }
+              return { mimeType, data: bytes.buffer };
+            }
+          }
+          const input = new RealTextEncoder().encode(payload);
+          const bytes = new Uint8Array(input.length);
+          let length = 0;
+          for (let i = 0; i < input.length; i++) {
+            if (input[i] === 0x25 && i + 2 < input.length) {
+              const pair = String.fromCharCode(input[i + 1], input[i + 2]);
+              if (hexPair.test(pair)) {
+                bytes[length++] = parseInt(pair, 16);
+                i += 2;
+                continue;
+              }
+            }
+            bytes[length++] = input[i];
+          }
+          return { mimeType, data: bytes.slice(0, length).buffer };
+        };
+
+        const onLinkClick = (event) => {
+          // Not instanceof Element: an artifact's own top-level class Element shadows the global.
+          if (typeof event.target?.closest !== "function") return;
+    
+          const linkEl = event.target.closest("a, area[href]");
+          const href = linkEl && resolvedHref(linkEl);
+          if (!href) return;
+
+          const fragment = sameDocumentFragment(linkEl);
+          if (fragment !== null) {
+            const handledByArtifact = event.defaultPrevented;
+            event.preventDefault();
+            if (handledByArtifact || fragment === "") return;
+            // Not for a script's click while the person is in the chat: the page may take the keyboard when its address changes.
+            if (false && (event.isTrusted || document.hasFocus())) moveAddress(fragment);
+            if (scrollToFragment(fragment, linkEl)) return;
+            // A fragment that names nothing in the artifact may name something in the host,
+            // such as a project thread. The artifact's own listeners still see the click.
+            realParent.postMessage({ type: 'openExternal', href }, '*');
+            return;
+          }
+          const filename = linkEl.getAttribute("download") ?? "";
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          followLink(href, filename);
+        };
+
+        const followLink = (href, filename) => {
+          if (/^blob(-request)?:/.test(href)) {
+            const blob = blobsByUrl.get(href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              realParent.postMessage({
+                type: "downloadFile",
+                filename,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              }, downloadTarget);
+            });
+          } else if (href.startsWith("data:")) {
+            const file = dataUrlFile(href);
+            if (!file) return;
+            realParent.postMessage({
+              type: "downloadFile",
+              filename,
+              data: file.data,
+              mimeType: file.mimeType,
+            }, downloadTarget);
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            realParent.postMessage({
+              type: 'openExternal',
+              href,
+            }, '*');
+          }
+        };
+        window.addEventListener('click', onLinkClick);
+
+        // HACK: a click on an <a download> or blob: link that is not in the document, or a dispatched click that does not bubble, never reaches the window
+        // listener, so the link gets a listener of its own while its click() or dispatchEvent() runs, after the artifact's. Change with app/page.tsx.
+        const RealAnchor = window.HTMLAnchorElement;
+        const RealMouseEvent = window.MouseEvent;
+        const anchorProto = RealAnchor?.prototype;
+        const superProto = anchorProto && Object.getPrototypeOf(anchorProto);
+        if (typeof RealAnchor === 'function' && typeof RealMouseEvent === 'function' && typeof superProto?.click === 'function' && typeof superProto?.dispatchEvent === 'function') {
+          const onMissedClick = (event) => {
+            if (!event.defaultPrevented) onLinkClick(event);
+          };
+          // A click that the artifact stops on its way up, or one in a shadow root, is missed too, and the browser drops that download without a word.
+          // An input, label or summary inside the link takes the click. The wait lets the artifact cancel it first.
+          window.addEventListener('click', (event) => {
+            const pressed = event.composedPath().find((el) => ['a', 'input', 'label', 'summary'].includes(el.localName));
+            if (pressed instanceof RealAnchor && !pressed.isContentEditable && event instanceof RealMouseEvent && event.cancelable) setTimeout(() => {
+              if (!event.defaultPrevented && pressed.matches('[download][href^="blob:"]')) followLink(pressed.href, pressed.download);
+            });
+          }, true);
+          // Links whose click() or dispatchEvent() is running, so a call made during it leaves the outer call's listener in place.
+          const listening = new WeakSet();
+          const callHearingMissed = (anchor, bubbles, call) => {
+            if (!(anchor instanceof RealAnchor) || !anchor.matches('[download], [href^="blob:"]') || (anchor.isConnected && bubbles) || listening.has(anchor)) {
+              return call();
+            }
+            listening.add(anchor);
+            anchor.addEventListener('click', onMissedClick);
+            try {
+              return call();
+            } finally {
+              listening.delete(anchor);
+              anchor.removeEventListener('click', onMissedClick);
+            }
+          };
+          anchorProto.click = function () {
+            return callHearingMissed(this, true, () => superProto.click.call(this));
+          };
+          anchorProto.dispatchEvent = function (event) {
+            const call = () => superProto.dispatchEvent.call(this, event);
+            return event instanceof RealMouseEvent && event.type === 'click' ? callHearingMissed(this, event.bubbles, call) : call();
+          };
+        }
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          realParent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+        const { failedLoadText, forwardConsole } = (() => {
+          function failedLoadText(r){try{const t=r;if(t.isTrusted!==!0||t.type!=="error")return;const e=t.target,i=e.complete===!1||e.naturalWidth>0||e.error===null;if(e.nodeType!==1||i)return;const n=e.currentSrc!==e.src&&e.currentSrc||e.getAttribute("src")||e.getAttribute("href");return n?`Couldn\u2019t load ${n.length>200?n.slice(0,100)+"\u2026"+n.slice(-100):n}`:void 0}catch{return}}function forwardConsole(r,t){const e=String,i=o=>{try{return failedLoadText(o)??e(o??"")}catch{return"[object Object]"}},n=[["log",""],["error","Error: "],["warn","Warning: "]];for(const[o,s]of n){const u=r[o];r[o]=(...c)=>{u.apply(r,c),t(s+c.map(i).join(" "))}}}
+          return { failedLoadText, forwardConsole };
+        })();
+        // Only for a page that still shows nothing a second later: one that draws usually works on after a refused sound or a failed side call.
+        // A frame hidden behind the code view has no height, so a full-window canvas there would read as empty.
+        window.addEventListener('unhandledrejection', (event) => {
+          // Read now: within the second, the page can point the same element at another file.
+          const failedLoad = failedLoadText(event.reason);
+          setTimeout(() => {
+            if (event.defaultPrevented || document.readyState === 'loading' || !window.innerHeight) return;
+            for (const el of document.querySelectorAll('body *')) {
+              if (el.getBoundingClientRect().height > 0) return;
+            }
+            if (document.body?.innerText.trim()) return;
+            realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + (event.reason?.message || failedLoad || event.reason) }, '*');
+          }, 1000);
+        });
+
+        try {
+          (() => {
+            const u=URL;function guardAgainstLeaving(t,d,g){const{navigation:n}=t;if(t===t.top||!(n instanceof t.EventTarget&&"currentEntry"in n))return()=>{};const{document:o,navigator:s}=t,i="userAgentData"in s,v=i?/^about:/:/^(?!https?:|data:|blob:)/,c=a=>{const{canIntercept:f,destination:l,downloadRequest:h}=a;if(a.defaultPrevented||!a.cancelable||f||h!==null||v.test(l.url)||(a.preventDefault(),!o.hasFocus()||!i&&o.activeElement?.matches(":read-write")))return;const e=new u(l.url),r=new u(o.baseURI);e.protocol==="blob:"||e.origin!==r.origin?s.userActivation?.isActive!==!1&&d(e.href):i&&e.hash&&e.pathname+e.search===r.pathname+r.search&&g?.(e.hash.slice(1))};return n.addEventListener("navigate",c),()=>n.removeEventListener("navigate",c)}
+            guardAgainstLeaving(window, (href) => followLink(href, ""), (fragment) => {
+              if (false) moveAddress(fragment);
+              scrollToFragment(fragment, document.activeElement ?? document.documentElement);
+            });
+          })();
+        } catch (e) {}
+
+        try {
+          if (false) (() => {
+            const U=/^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/;function sendSubmitEvents(o){const{document:d,SubmitEvent:w}=o,{apply:x,get:m,getPrototypeOf:A}=Reflect,{stringify:K}=JSON,{max:D}=Math,I=String,r=o.HTMLFormElement.prototype,C=o.Document.prototype,L=m(r,"requestSubmit");let M=!L;const u=d.createElement("form");if(u.addEventListener("submit",t=>{M=!0,t.preventDefault(),t.stopPropagation()}),d.documentElement.append(u),u.requestSubmit?.(),u.remove(),M)return;const v=o.setTimeout.bind(o),R=o.clearTimeout.bind(o),c=(t,e)=>m(r,e,t),p=new WeakSet,k=t=>/^(submit|image)$/.test(t.type),E=(t,e)=>{if(p.has(t)||!c(t,"isConnected"))return;const n=C.hasFocus.call(d)?"reportValidity":"checkValidity";p.add(t);const s=(c(t,"noValidate")||e?.formNoValidate||r[n].call(t))&&r.dispatchEvent.call(t,new w("submit",{bubbles:!0,cancelable:!0,submitter:e}));p.delete(t),s&&(e?.formMethod||c(t,"method"))==="dialog"&&r.closest.call(t,"dialog")?.close(e?.getAttribute("value")??void 0)},f=t=>t.composedPath().find(e=>e.tagName==="BUTTON"||e.tagName==="INPUT");let T=0,H=0;const S=t=>{T+=t.filter(({target:e,attributeName:n,oldValue:s})=>!n||r.getAttribute.call(e,n)!==s).length},b=new o.MutationObserver(S),g=t=>{S(b.takeRecords());const e=[...c(t,"elements")];return K([T,e.map(n=>[n.checked,I(n.value)])])},N=(t,e)=>{for(const n of[d,t.getRootNode()])b.observe(n,{subtree:!0,childList:!0,attributeOldValue:!0,characterData:!0});return R(H),H=v(()=>b.disconnect(),1e3),g(e)},h=()=>{T++};let y;const O=t=>{const e=f(t);y=t.type==="keydown"&&t.key==="Enter"&&e?.form?N(e,e.form):void 0},F=new WeakMap,V=t=>{const e=f(t);if(e?.form){const n=N(e,e.form);F.set(e,t.isTrusted&&!t.detail&&y||n)}},P=new WeakSet,B=o.EventTarget.prototype,_=Object.freeze({__proto__:null,apply(t,e,n){x(t,e,n),e&&n[0]==="click"&&P.add(e)}});B.addEventListener=new Proxy(m(B,"addEventListener"),_);const q=(t,e)=>{const n=t.composedPath(),s=D(n.indexOf(e.form),n.indexOf(e)+1),l=e.hasAttribute("type");return n.slice(0,s).some(i=>i.onclick||!l&&P.has(i))},W=Object.entries({click:V,copy:h,DOMActivate:t=>{const e=f(t);t.isTrusted&&e?.form&&k(e)&&!e.matches(":disabled")&&!q(t,e)&&g(e.form)===F.get(e)&&E(e.form,e)},keydown:O,keypress:t=>{const e=t.composedPath()[0],{form:n}=e,s=a=>a.tagName==="INPUT"&&U.test(a.type);if(!t.isTrusted||t.key!=="Enter"||!n||!s(e))return;const l=e.getRootNode(),i=[...c(n,"elements"),...A(l).querySelectorAll.call(l,"input[type=image]")].filter(a=>a.form===n);if(i.filter(s).length===1&&!i.some(k)){const a=y;v(()=>{!t.defaultPrevented&&g(n)===a&&E(n,null)})}},keyup:O,focusin:h,submit:h});for(const[t,e]of W)o.addEventListener(t,e,!0);r.requestSubmit=function(t){L.call(this,t),E(this,t??null)}}
+            sendSubmitEvents(window);
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const m=1e3,b=Reflect.apply;function lacksWebgl(e,l=Object.getOwnPropertyDescriptor(e.HTMLCanvasElement.prototype,"getContext")?.value){if(typeof e.WebGLRenderingContext!="function")return!0;if(typeof l!="function")return!1;const u=e.document.createElement("canvas"),o=b(l,u,["webgl"])??b(l,u,["experimental-webgl"]);return o instanceof e.WebGLRenderingContext&&o.getExtension("WEBGL_lose_context")?.loseContext(),o===null}function watchWebgl(e,l){const u=e.setTimeout.bind(e),o=e.HTMLCanvasElement.prototype,i=Object.getOwnPropertyDescriptor(o,"getContext"),f=i?.value;if(!i||typeof f!="function")return()=>{};let s=!1,d=!1,p=!1,c=null;const g=new WeakSet,h=new WeakSet,C=t=>{const{width:n,height:r}=t.getBoundingClientRect();return t.isConnected&&t.ownerDocument===e.document&&n>0&&r>0},a=()=>{d||(d=p)},L=(t,n,r)=>{if(n!=="webgl"&&n!=="webgl2"&&n!=="experimental-webgl"){r&&h.add(t);return}if(r){c=!0;return}s||g.has(t)||(c??(c=!lacksWebgl(e,f)),!c&&(g.add(t),e.addEventListener("error",a),e.addEventListener("unhandledrejection",a),p=!0,u(()=>{p=!1},0),u(()=>{!s&&!h.has(t)&&(d||C(t))&&(s=!0,l())},1e3)))};return Object.defineProperty(o,"getContext",{...i,value:function(...n){const r=b(f,this,n);try{L(this,n[0],r!==null)}catch{}return r}}),()=>{s=!0,e.removeEventListener("error",a),e.removeEventListener("unhandledrejection",a),Object.defineProperty(o,"getContext",i)}}
+            watchWebgl(window, () => realParent.postMessage({ type: 'webglUnavailable' }, '*'));
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const H=Reflect.apply,x=/^(pointer|mouse)(down|up)$|^touch(start|end)$|^click$/,R=500;function gateFocus(t,M){const o=t.document,a=o.hasFocus.bind(o),m=t.setTimeout.bind(t),g=t.queueMicrotask.bind(t),y=t.performance.now.bind(t.performance),L=t.Element;let l=null,i={},E=null,f=!1,d=!1,p=0;const r=(e,n)=>{const s=e,b=s[n];return s[n]=function(...v){const k=t.event;if(a()||y()<p||k?.isTrusted&&x.test(k.type)){H(b,this,v);return}E=o.activeElement,this instanceof L?(this===l||!f)&&(i={...this===l&&i,[n]:v},l=this,f=!0,g(()=>f=!1)):l??(l=o.body),d||(d=!0,M())},()=>{s[n]=b}},S=[r(t,"focus"),r(t.HTMLElement.prototype,"focus"),r(t.SVGElement.prototype,"focus"),r(t.HTMLInputElement.prototype,"select"),r(t.HTMLTextAreaElement.prototype,"select")];let u=null;const T=()=>{const e=u;if(u=null,!a())return;const n=l,s=i;l=null,i={},(o.activeElement===o.body||e===null&&o.activeElement===E)&&o.getSelection()?.isCollapsed!==!1&&(e===null||e==="mouse")&&(n?.localName==="iframe"&&n.blur(),n?.focus({...s.focus?.[0],...e!==null&&{preventScroll:!0}}),s.select&&n?.select())},h=new AbortController,c=(e,n,s=!1)=>t.addEventListener(e,n,{capture:s,signal:h.signal});c("pointerdown",e=>u=e.pointerType,!0),c("pointercancel",()=>u=null,!0),c("blur",()=>{u=null,p=0});for(const e of["pointerdown","contextmenu"])c(e,n=>{n.isTrusted&&(n.button>0||e==="contextmenu")&&(p=y()+R)},!0);return c("click",e=>{e.isTrusted&&u!==null&&!a()&&t.focus(),m(T,0)},!0),c("focus",()=>{d=!1,m(()=>u??T(),0)},!0),()=>{h.abort(),l=null,S.forEach(e=>e())}}
+            gateFocus(window, () => realParent.postMessage({ type: 'focusRefused' }, '*'));
+          })();
+        } catch (e) {}
+
+        // Last, so that if this throws, everything above is already set up.
+        forwardConsole(window.console, (line) => realParent.postMessage({ type: 'console', message: line }, '*'));
+      })();
+    </script>
+  <style id="claude-scrollbar">@layer claude-scrollbar{*{scrollbar-width:thin}html{scrollbar-color:rgb(128 128 128 / 50%) transparent}}</style><script>
+(function(){"use strict";if(window.__coworkHtmlReviewGuest)return;window.__coworkHtmlReviewGuest=true;var READY_TYPE="__cowork_html_review_ready__";var SEL_CLASS="__cwhr-sel";var CONTEXT_LEN=32;var EXACT_CAP=1000;var port=null;var mode=false;var chordLive=false;var pins=[];var quotes=[];var quoteRanges=Object.create(null);var hoverEl=null;var selected=null;var hasTextSel=false;var rafPending=false;var _MessageChannel=window.MessageChannel;var _topPost=window.top.postMessage.bind(window.top);function visibleText(el){var t=typeof el.innerText==="string"?el.innerText:(el.textContent||"");return t.replace(/\s+/g," ").trim();}var BUBBLE_CURSOR= "url(\"data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E\") 1 23, url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC\") 1 23, default";function injectStyle(){var style=document.createElement("style");var ANY=":not(#__cwhr_)";var MODE="html[data-cwhr-mode]";var COMPOSING=MODE+"[data-cwhr-composing]";style.textContent="."+SEL_CLASS+"{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}"+MODE+ANY+","+MODE+" "+ANY+"{cursor:"+BUBBLE_CURSOR+" !important;}"+COMPOSING+ANY+","+COMPOSING+" "+ANY+"{cursor:default !important;}";(document.head||document.documentElement).appendChild(style);}function isUnique(sel){try{return document.querySelectorAll(sel).length===1;}catch(e){return false;}}function hasInvisibles(s){for(var i=0;i<s.length;i++){var c=s.codePointAt(i);if(c>0xffff)i++;if(c<=0x1f||c===0x061c||c===0x070f||c===0xad||(c>=0x7f&&c<=0x9f)||c===0x115f||c===0x1160||c===0x180e||(c>=0x200b&&c<=0x200f)||(c>=0x202a&&c<=0x202e)||(c>=0x2060&&c<=0x2064)||(c>=0x2066&&c<=0x2069)||c===0x3164||c===0xfeff||(c>=0xfff9&&c<=0xfffb)||c===0xffa0||(c>=0xe0000&&c<=0xe007f)){return true;}}return false;}function escapeAttr(v){return String(v).replace(/\\/g,"\\\\").replace(/"/g,'\\"');}function selectorFor(el){if(el.id&&!hasInvisibles(el.id)&&isUnique("#"+CSS.escape(el.id))){return"#"+CSS.escape(el.id);}for(var i=0;i<el.attributes.length;i++){var attr=el.attributes[i];if(attr.name.indexOf("data-")===0&&attr.value&&!hasInvisibles(attr.value)){var dataSel="["+attr.name+'="'+escapeAttr(attr.value)+'"]';if(isUnique(dataSel))return dataSel;}}var parts=[];var cur=el;while(cur&&cur!==document.body&&cur.nodeType===1&&parts.length<10){var sel=cur.tagName.toLowerCase();var parent=cur.parentElement;if(parent){var sameTag=[];for(var c=0;c<parent.children.length;c++){if(parent.children[c].tagName===cur.tagName)sameTag.push(parent.children[c]);}if(sameTag.length>1){sel+=":nth-of-type("+(sameTag.indexOf(cur)+1)+")";}}parts.unshift(sel);if(parent&&parent.id&&!hasInvisibles(parent.id)&&isUnique("#"+CSS.escape(parent.id))){parts.unshift("#"+CSS.escape(parent.id));return parts.join(" > ");}cur=parent;}if(cur===document.body){parts.unshift("body");return parts.join(" > ");}return":not(*)";}function descriptorFor(el){var tag="<"+el.tagName.toLowerCase()+">";var idPart=el.id?" #"+el.id:"";var text=visibleText(el).slice(0,60);var textPart=text?' "'+text+'"':"";var section=el.parentElement;while(section&&(!section.id||section.id.indexOf("artifacts-component-root")===0)){section=section.parentElement;}var sectionPart=section&&section.id?" in #"+section.id:"";return(tag+idPart+textPart+sectionPart).slice(0,400);}function textOffset(node,offset){var body=document.body;if(!body)return-1;try{var pre=document.createRange();pre.selectNodeContents(body);pre.setEnd(node,offset);return pre.toString().length;}catch(e){return-1;}}function rangeForOffsets(start,end){var body=document.body;if(!body)return null;var walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);var acc=0;var range=document.createRange();var haveStart=false;var t;while((t=walker.nextNode())){var next=acc+t.length;if(!haveStart&&start<next){range.setStart(t,start-acc);haveStart=true;}if(haveStart&&end<=next){range.setEnd(t,end-acc);return range;}acc=next;}return null;}function locateQuote(text,q){var ex=q.exact;if(!ex)return null;var hint=q.startOffset>=0?q.startOffset:0;if(text.slice(hint,hint+ex.length)===ex){return{start:hint,end:hint+ex.length};}var best=-1;var bestScore=-1;var bestDist=Infinity;var scanned=0;for(var idx=text.indexOf(ex);idx!==-1&&++scanned<=1000;idx=text.indexOf(ex,idx+1)){var before=text.slice(Math.max(0,idx-CONTEXT_LEN),idx);var after=text.slice(idx+ex.length,idx+ex.length+CONTEXT_LEN);var sc=0;for(var i=1;i<=q.prefix.length&&i<=before.length;i++){if(q.prefix[q.prefix.length-i]!==before[before.length-i])break;sc++;}for(var j=0;j<q.suffix.length&&j<after.length;j++){if(q.suffix[j]!==after[j])break;sc++;}var dist=Math.abs(idx-hint);if(sc>bestScore||(sc===bestScore&&dist<bestDist)){best=idx;bestScore=sc;bestDist=dist;}}return best===-1?null:{start:best,end:best+ex.length};}function collectLineRects(range,cap){var out=[];var rects=range.getClientRects();for(var i=0;i<rects.length&&out.length<cap;i++){var r=rects[i];if(r.width>0&&r.height>0){out.push({x:r.left,y:r.top,w:r.width,h:r.height});}}return out;}function reportTextSel(full){if(!port)return;var sel=window.getSelection();var r=sel&&!sel.isCollapsed&&sel.rangeCount>0?sel.getRangeAt(0):null;if(!r||!document.body||!document.body.contains(r.commonAncestorContainer)){if(hasTextSel){hasTextSel=false;port.postMessage({type:"textClear"});}return;}hasTextSel=true;var br=r.getBoundingClientRect();var msg={type:"textCapture",rect:{x:br.left,y:br.top,w:br.width,h:br.height},lineRects:collectLineRects(r,80),};if(full){var live=document.body.textContent||"";var so=textOffset(r.startContainer,r.startOffset);var eo=textOffset(r.endContainer,r.endOffset);if(so<0||eo<0||eo<=so){hasTextSel=false;port.postMessage({type:"textClear"});return;}var capped=Math.min(eo,so+EXACT_CAP);if(capped<eo){var hc=live.charCodeAt(capped-1);if(hc>=0xd800&&hc<=0xdbff)capped--;}if(capped<=so){port.postMessage(msg);return;}var pStart=Math.max(0,so-CONTEXT_LEN);var pc=live.charCodeAt(pStart);if(pc>=0xdc00&&pc<=0xdfff)pStart++;var sEnd=Math.min(live.length,capped+CONTEXT_LEN);if(sEnd<live.length){var sc=live.charCodeAt(sEnd-1);if(sc>=0xd800&&sc<=0xdbff)sEnd--;}msg.exact=live.slice(so,capped);msg.prefix=live.slice(pStart,so);msg.suffix=live.slice(capped,sEnd);msg.startOffset=so;msg.endOffset=capped;}port.postMessage(msg);}function clearSelection(){if(selected){selected.classList.remove(SEL_CLASS);selected=null;}}var cursorPending=false;var cursorX=-1;var cursorY=-1;function flushCursor(){cursorPending=false;if(!port)return;var hover=null;if(hoverEl&&hoverEl.nodeType===1&&hoverEl!==document.body&&hoverEl!==document.documentElement){var r=hoverEl.getBoundingClientRect();if(r.width>0||r.height>0){hover={x:r.left,y:r.top,w:r.width,h:r.height};}}port.postMessage({type:"cursor",x:cursorX,y:cursorY,hover:hover});}function scheduleCursor(){if(!cursorPending){cursorPending=true;requestAnimationFrame(flushCursor);}}function onMouseMove(ev){if(!mode||!port)return;var de=document.documentElement;if(ev.clientX>=de.clientWidth||ev.clientY>=de.clientHeight){cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();return;}cursorX=ev.clientX;cursorY=ev.clientY;hoverEl=ev.target;scheduleCursor();}function onMouseLeave(){if(!mode||!port)return;cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();}function onClick(ev){if(!port)return;if(!mode){var s=window.getSelection();if(!s||s.isCollapsed)port.postMessage({type:"clickAway"});return;}ev.preventDefault();ev.stopImmediatePropagation();var el=ev.target;if(!el||el.nodeType!==1||el===document.documentElement)return;if(el===document.body&&el.firstElementChild){}clearSelection();selected=el;el.classList.add(SEL_CLASS);var rect=el.getBoundingClientRect();var pinX=rect.width>0?(ev.clientX-rect.left)/ rect.width:0.5;var pinY=rect.height>0?(ev.clientY-rect.top)/ rect.height:0.5;port.postMessage({type:"capture",selector:selectorFor(el).slice(0,1000),textHint:visibleText(el).slice(0,300),descriptor:descriptorFor(el),pinX:Math.min(1,Math.max(0,pinX)),pinY:Math.min(1,Math.max(0,pinY)),clientX:ev.clientX,clientY:ev.clientY,rectLeft:rect.left,rectTop:rect.top,});}var keyEl=null;var keyAt=-1;function collectBlocks(el,out){for(var c=el.firstElementChild;c&&out.length<2000;c=c.nextElementSibling){var drawn=c.getClientRects().length>0;var own=/^(tr|img|svg|canvas|video|iframe|input|select|textarea|button|pre)$/i.test(c.tagName);for(var n=c.firstChild;n&&!own;n=n.nextSibling)own=n.nodeType===3&&/\S/.test(n.data);if(drawn&&own)out.push(c);var inner=!own||c.querySelector("p,h1,h2,h3,h4,h5,h6,li")?c:null;if(inner&&(drawn||getComputedStyle(c).display==="contents"))collectBlocks(inner,out);}return out;}function step(by){if(!mode||by===null)return onMouseLeave();var blocks=collectBlocks(document.body,[]);var i=blocks.indexOf(keyEl);if(i<0&&keyEl)i=keyAt;if(i<0)i=blocks.findIndex(function(b){return b.getBoundingClientRect().top>=0;});else i+=by;i=Math.max(0,Math.min(blocks.length-1,i));keyEl=hoverEl=blocks[i]||null;keyAt=i;if(!keyEl)return;keyEl.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});cursorX=cursorY=0;scheduleCursor();var tag=keyEl.tagName.toLowerCase();var label=keyEl.getAttribute("aria-label");var drawn=tag==="svg"||tag==="canvas"||keyEl.getAttribute("role")==="img";var text=(drawn&&label)||visibleText(keyEl)||keyEl.getAttribute("alt")||label||"";port.postMessage({type:"block",text:text.slice(0,300),tag:tag,index:i,count:blocks.length});}function pick(){if(!mode||!keyEl||!keyEl.isConnected)return;var r=keyEl.getBoundingClientRect();var nothing=function(){};onClick({target:keyEl,clientX:Math.max(0,r.left)+Math.min(12,r.width/ 2),clientY:Math.max(0,r.top)+Math.min(12,r.height/ 2),preventDefault:nothing,stopImmediatePropagation:nothing,});}function reportRects(){rafPending=false;if(!port)return;if(selected){var sr=selected.getBoundingClientRect();port.postMessage({type:"selRect",left:sr.left,top:sr.top,w:sr.width,h:sr.height,found:(sr.width>0||sr.height>0)&&document.documentElement.contains(selected),});}var rects=[];for(var i=0;i<pins.length;i++){var p=pins[i];var el=null;try{el=document.querySelector(p.selector);}catch(e){el=null;}if(!el){rects.push({id:p.id,x:0,y:0,found:false});continue;}var r=el.getBoundingClientRect();if(r.width===0&&r.height===0){rects.push({id:p.id,x:0,y:0,found:false});continue;}rects.push({id:p.id,x:r.left+p.pinX*r.width,y:r.top+p.pinY*r.height,found:true,});}var quoteRects=[];if(quotes.length>0){var live=null;for(var qi=0;qi<quotes.length;qi++){var q=quotes[qi];var qr=quoteRanges[q.id];if(qr===undefined){if(live===null){live=(document.body&&document.body.textContent)||"";}var loc=locateQuote(live,q);qr=(loc&&rangeForOffsets(loc.start,loc.end))||null;quoteRanges[q.id]=qr;}var qlr=qr?collectLineRects(qr,80):[];quoteRects.push(qlr.length>0?{id:q.id,found:true,lineRects:qlr}:{id:q.id,found:false,lineRects:[]});}}sentScrollY=window.scrollY||0;port.postMessage({type:"rects",rects:rects,quoteRects:quoteRects,scrollY:sentScrollY,});}function scheduleRects(){if(rafPending)return;rafPending=true;var done=false;function run(){if(done)return;done=true;reportRects();}requestAnimationFrame(run);setTimeout(run,150);}var sentScrollY=0;function scheduleAnchoredRects(){if(selected||pins.length>0||quotes.length>0)scheduleRects();}function setMode(on){mode=!!on;document.documentElement.toggleAttribute("data-cwhr-mode",mode);if(!mode){hoverEl=keyEl=null;clearSelection();}}function setComposing(open){document.documentElement.toggleAttribute("data-cwhr-composing",!!open);}function onPortMessage(ev){var data=ev.data;if(!data)return;if(data.type==="mode")setMode(data.on);else if(data.type==="composing")setComposing(data.open);else if(data.type==="chordLive")chordLive=!!data.on;else if(data.type==="step")step(data.by);else if(data.type==="pick")pick();else if(data.type==="pins"){pins=Array.isArray(data.pins)?data.pins:[];scheduleRects();}else if(data.type==="quotes"){quotes=Array.isArray(data.quotes)?data.quotes:[];quoteRanges=Object.create(null);scheduleRects();}else if(data.type==="clearSelection"){clearSelection();}else if(data.type==="clearTextSel"){var ts=window.getSelection();if(ts)ts.removeAllRanges();hasTextSel=false;}else if(data.type==="restoreScroll"){var ry=Number(data.y);if(isFinite(ry)&&ry>0){window.scrollTo(0,ry);window.addEventListener("load",function(){window.scrollTo(0,ry);});}}}function start(){injectStyle();var channel=new _MessageChannel();port=channel.port1;port.onmessage=onPortMessage;_topPost({type:READY_TYPE,token:"30e258df-5673-4e54-9172-dcc5eb3b3bd4"},"*",[channel.port2]);document.addEventListener("mousemove",onMouseMove,true);document.documentElement.addEventListener("mouseleave",onMouseLeave);document.addEventListener("click",onClick,true);function onSelCommit(){reportTextSel(true);}document.addEventListener("mouseup",onSelCommit,true);document.addEventListener("keyup",onSelCommit,true);document.addEventListener("selectionchange",function(){var s=window.getSelection();if(hasTextSel&&(!s||s.isCollapsed))reportTextSel(false);});document.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&port)port.postMessage({type:"dismiss"});if(chordLive&&port&&ev.altKey){var t=ev.composedPath?ev.composedPath()[0]:ev.target;var editable=!!t&&(t.isContentEditable===true||t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.tagName==="SELECT");if(!editable&&ev.code==="KeyC"&&!ev.metaKey&&!ev.ctrlKey&&!ev.shiftKey)ev.preventDefault();if(!ev.repeat){port.postMessage({type:"chord",key:ev.key,code:ev.code,meta:ev.metaKey,ctrl:ev.ctrlKey,shift:ev.shiftKey,composing:ev.isComposing===true,editable:editable,});}}},true);var textSelPending=false;function scheduleTextSel(){if(textSelPending)return;textSelPending=true;requestAnimationFrame(function(){textSelPending=false;reportTextSel(false);});}function onLayoutChange(){scheduleRects();if(mode&&hoverEl)scheduleCursor();if(hasTextSel)scheduleTextSel();}window.addEventListener("scroll",onLayoutChange,true);window.addEventListener("resize",onLayoutChange);var observer=new MutationObserver(function(){quoteRanges=Object.create(null);scheduleAnchoredRects();if(hasTextSel)scheduleTextSel();});function observe(){if(document.body)observer.observe(document.body,{childList:true,subtree:true});}if(document.body)observe();else document.addEventListener("DOMContentLoaded",observe);setInterval(function(){if((window.scrollY||0)!==sentScrollY)scheduleRects();else scheduleAnchoredRects();},2000);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",start);}else{start();}})();
+</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Card Workspace</title>
+<style>
+  :root {
+    --taupe: #463f3a;
+    --grey-olive: #8a817c;
+    --silver: #bcb8b1;
+    --parchment: #f4f3ee;
+    --powder-blush: #e0afa0;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--taupe); }
+
+  #toolbar {
+    position: fixed; top: 0; left: 0; right: 0; height: 52px; z-index: 100000;
+    display: flex; align-items: center; gap: 12px; padding: 0 16px;
+    background: var(--taupe); color: var(--parchment); box-shadow: 0 2px 8px rgba(0,0,0,.25);
+  }
+  #toolbar button {
+    background: var(--powder-blush); color: var(--taupe); border: 0; border-radius: 6px;
+    padding: 8px 14px; font-weight: 600; font-size: 14px; cursor: pointer; white-space: nowrap;
+  }
+  #toolbar button:hover { background: var(--parchment); }
+  #toolbar .hint { font-size: 12px; opacity: .65; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #toolbar .right { display: flex; align-items: center; gap: 14px; margin-left: auto; }
+  #counter { font-size: 14px; white-space: nowrap; }
+
+  #viewport {
+    position: fixed; top: 52px; left: 0; right: 0; bottom: 0;
+    overflow: auto; background: var(--silver); cursor: grab;
+  }
+  #viewport.panning { cursor: grabbing; }
+
+  #workspace {
+    position: relative; width: 4000px; height: 3000px;
+    background-image: radial-gradient(var(--grey-olive) 1.2px, transparent 1.2px);
+    background-size: 28px 28px;
+  }
+
+  .card {
+    position: absolute; width: 240px; background: var(--parchment);
+    border-radius: 8px; border: 1px solid var(--grey-olive);
+    box-shadow: 0 2px 6px rgba(0,0,0,.15);
+    display: flex; flex-direction: column; cursor: default;
+  }
+  .card.dragging { box-shadow: 0 10px 24px rgba(0,0,0,.3); }
+  .card.has-above { border-top-left-radius: 0; border-top-right-radius: 0; }
+  .card.has-below { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+  .card.has-above .grip { border-radius: 0; }
+
+  .grip {
+    position: relative; height: 20px; background: var(--powder-blush); border-radius: 7px 7px 0 0;
+    display: flex; align-items: center; justify-content: flex-end;
+    padding: 0 6px; cursor: grab; touch-action: none; user-select: none;
+  }
+  .card.has-above .grip { cursor: default; }
+  .card.dragging .grip { cursor: grabbing; }
+  .grip .handle {
+    position: absolute; left: 50%; top: 0; height: 20px; width: 60px; margin-left: -30px;
+    display: flex; align-items: center; justify-content: center; cursor: grab;
+  }
+  .grip .handle::before {
+    content: ""; width: 34px; height: 5px; border-radius: 3px; background: var(--taupe); opacity: .55;
+  }
+  .grip .handle:hover::before { opacity: .9; }
+  .grip .del {
+    position: relative; border: 0; background: transparent; color: var(--taupe); cursor: pointer;
+    font-size: 16px; line-height: 1; padding: 0 2px;
+  }
+  .grip .del:hover { color: var(--parchment); }
+
+  .body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
+
+  .title {
+    width: 100%; border: 0; background: transparent; outline: none;
+    font: 600 17px system-ui, sans-serif; color: var(--taupe); padding: 2px 0; text-align: center;
+    border-bottom: 1px dashed transparent;
+  }
+  .title:focus { border-bottom-color: var(--grey-olive); }
+
+  .details {
+    width: 100%; border: 0; background: color-mix(in srgb, var(--silver) 40%, var(--parchment)); border-radius: 5px; outline: none;
+    font: 14px/1.4 system-ui, sans-serif; color: var(--taupe); padding: 8px;
+    resize: none; overflow: hidden; min-height: 60px;
+  }
+
+  .card.special { background: var(--taupe); border-color: var(--grey-olive); }
+  .card.special .title { color: var(--parchment); }
+  .card.special .title:focus { border-bottom-color: var(--silver); }
+  .card.special .details {
+    background: color-mix(in srgb, var(--grey-olive) 45%, var(--taupe)); color: var(--parchment);
+  }
+  .card.special .add-text { border-color: var(--silver); color: var(--silver); }
+  .card.special .add-text:hover { background: var(--grey-olive); color: var(--parchment); }
+
+  .details.idle { text-align: center; min-height: 0; }
+
+  .add-text {
+    align-self: center; border: 1px dashed var(--grey-olive); background: transparent;
+    color: var(--grey-olive); font-size: 14px; line-height: 1; padding: 2px 10px; border-radius: 12px; cursor: pointer;
+  }
+  .add-text:hover { background: var(--silver); color: var(--taupe); }
+
+  #dropIndicator {
+    position: absolute; width: 240px; height: 6px; margin-top: -3px; border-radius: 3px;
+    pointer-events: none; display: none; border: 1px dashed var(--taupe); background: transparent;
+  }
+  #dropIndicator.armed { background: var(--powder-blush); border: 1px solid var(--taupe); box-shadow: 0 0 0 4px rgba(224,175,160,.55); height: 8px; margin-top: -4px; }
+
+  #modal { position: fixed; inset: 0; z-index: 200000; background: rgba(70,63,58,.6); display: flex; align-items: center; justify-content: center; }
+  #modal[hidden] { display: none; }
+  #modal .box {
+    background: var(--parchment); color: var(--taupe); border-radius: 10px; padding: 20px 22px;
+    width: 380px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); overflow: auto;
+    box-shadow: 0 12px 32px rgba(0,0,0,.35);
+  }
+  #modal h2 { margin: 0 0 14px; font-size: 18px; }
+  #modal fieldset { border: 0; padding: 0; margin: 0 0 14px; }
+  #modal legend { font-size: 12px; color: var(--grey-olive); padding: 0; margin-bottom: 6px; text-transform: uppercase; letter-spacing: .04em; }
+  #modal label { display: block; font-size: 14px; padding: 3px 0; cursor: pointer; }
+  #pickList { margin: 4px 0 0 22px; }
+  #pickList[hidden] { display: none; }
+  #modal .err { color: #a3392b; font-size: 13px; min-height: 18px; margin: 0 0 8px; }
+  #modal .actions { display: flex; justify-content: flex-end; gap: 8px; }
+  #modal .actions button { border: 0; border-radius: 6px; padding: 8px 14px; font-weight: 600; font-size: 14px; cursor: pointer; background: var(--silver); color: var(--taupe); }
+  #modal .actions button.go { background: var(--taupe); color: var(--parchment); }
+</style>
+<style>.__cwhr-sel{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}html[data-cwhr-mode]:not(#__cwhr_),html[data-cwhr-mode] :not(#__cwhr_){cursor:url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E") 1 23, url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC") 1 23, default !important;}html[data-cwhr-mode][data-cwhr-composing]:not(#__cwhr_),html[data-cwhr-mode][data-cwhr-composing] :not(#__cwhr_){cursor:default !important;}</style></head>
+<body id="artifacts-component-root-html">
+
+<div id="toolbar">
+  <button id="addBtn">+ Add card</button>
+  <button id="addSpecialBtn">+ Add header card</button>
+  <span class="hint">Drag the background to pan. Pause a card under another to stack it.</span>
+  <div class="right">
+    <span id="counter">15 cards, 3 in lists</span>
+    <button id="saveBtn">Save workspace</button>
+    <button id="exportBtn" style="">Export</button>
+  </div>
+</div>
+
+<div id="viewport">
+  <div id="workspace"><div id="dropIndicator" class=""></div></div>
+</div>
+
+<div id="modal" hidden="">
+  <div class="box">
+    <h2>Export lists</h2>
+    <fieldset>
+      <legend>Format</legend>
+      <label><input type="radio" name="fmt" value="pdf" checked=""> PDF (one file, letter pages)</label>
+      <label><input type="radio" name="fmt" value="jpg"> JPG (one 9:16 vertical image per list)</label>
+    </fieldset>
+    <fieldset>
+      <legend>Lists</legend>
+      <label><input type="radio" name="scope" value="all" checked=""> All lists</label>
+      <label><input type="radio" name="scope" value="pick"> Choose lists</label>
+      <div id="pickList" hidden=""></div>
+    </fieldset>
+    <p class="err" id="exportErr"></p>
+    <div class="actions">
+      <button id="cancelExport">Cancel</button>
+      <button id="doExport" class="go">Export</button>
+    </div>
+  </div>
+</div>
+
+<script type="application/json" id="seed">{"cards":[{"id":"cmxi2q0t4v6xh","x":17.699874877929688,"y":196.6000213623047,"title":"Shake Change","text":null,"z":34,"above":"cmxi2tlnzdzso"},{"id":"cmxi2q49s4arg","x":16.89995574951172,"y":302.2000732421875,"title":"ACR","text":null,"z":37,"above":"cmxi2q0t4v6xh"},{"id":"cmxi2qh9025k9","x":686.4999694824219,"y":34.20000457763672,"title":"CAAN","text":null,"z":9},{"id":"cmxi2qkni4uej","x":844.1000061035156,"y":200.5999755859375,"title":"DAID","text":null,"z":10},{"id":"cmxi2qopqk5ld","x":349.69989013671875,"y":145.00003051757812,"title":"Professors Nightmare","text":null,"z":11},{"id":"cmxi2spsmsngx","x":1081.7000579833984,"y":311.0000305175781,"title":"Coins Across","text":"Full routine with coin squeeze","z":17},{"id":"cmxi2tlnzdzso","x":15.800003051757812,"y":103.79998779296875,"title":"Triumph","text":null,"z":33,"above":"cmxi2xmfwrspb"},{"id":"cmxi2ttxobmvl","x":472.60003662109375,"y":335.79998779296875,"title":"Invisible Deck","text":null,"z":20},{"id":"cmxi2u69rr7np","x":739.7999877929688,"y":311.8000183105469,"title":"Biddle","text":null,"z":23},{"id":"cmxi2xmfwrspb","x":16.599990844726562,"y":4.599998474121094,"title":"CARD ROUTINE","text":null,"z":22,"special":true},{"id":"cmxi320zjc6pu","x":1102.2000122070312,"y":46.99998474121094,"title":"Persona","text":null,"z":24},{"id":"cmxi3294njg8p","x":303.40000915527344,"y":17.79998016357422,"title":"Lie to me","text":"with which hand warm-up","z":39,"above":null},{"id":"cmxi32fbuhp89","x":304.6000061035156,"y":455.0000305175781,"title":"Memory Test","text":null,"z":26},{"id":"cmxi32nmo63zz","x":594.2000122070312,"y":209.4000244140625,"title":"Book Test","text":null,"z":27},{"id":"cmxi332wkruxn","x":753.4000244140625,"y":485.8000793457031,"title":"Flex Reading","text":null,"z":29},{"id":"cmxi37nowd1ja","x":1134.2000122070312,"y":171,"title":"This 'n That","text":null,"z":32}],"scrollX":0,"scrollY":0,"savedAt":1796940135405}</script>
+<script>
+(function () {
+  var STORE_KEY = "card-workspace-v1";
+  var CARD_W = 240;
+  var viewport = document.getElementById("viewport");
+  var workspace = document.getElementById("workspace");
+  var counterEl = document.getElementById("counter");
+  var exportBtn = document.getElementById("exportBtn");
+  var cards = [];
+  var els = {};
+  var byId = {};
+  var topZ = 1;
+
+  var indicator = document.createElement("div");
+  indicator.id = "dropIndicator";
+  workspace.appendChild(indicator);
+
+  /* ---------- storage ---------- */
+  function load() {
+    var local = null, seed = null;
+    try {
+      var raw = localStorage.getItem(STORE_KEY);
+      if (raw) local = JSON.parse(raw);
+    } catch (e) {}
+    try {
+      var t = document.getElementById("seed").textContent.trim();
+      if (t) seed = JSON.parse(t);
+    } catch (e) {}
+    if (seed && (!local || (seed.savedAt || 0) > (local.savedAt || 0))) return seed;
+    return local || seed;
+  }
+  function stateJson() {
+    return JSON.stringify({
+      cards: cards,
+      scrollX: viewport.scrollLeft,
+      scrollY: viewport.scrollTop,
+      savedAt: Date.now()
+    }, function (k, v) { return (k.charAt(0) === "_") ? undefined : v; });
+  }
+  function save() {
+    try {
+      localStorage.setItem(STORE_KEY, stateJson());
+    } catch (e) {}
+  }
+
+  function uid() { return "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+  /* ---------- list structure ---------- */
+  function index() { byId = {}; cards.forEach(function (c) { byId[c.id] = c; }); }
+  function nextOf(c) {
+    for (var i = 0; i < cards.length; i++) if (cards[i].above === c.id) return cards[i];
+    return null;
+  }
+  function chainFrom(head) {
+    var arr = [head], n;
+    while ((n = nextOf(arr[arr.length - 1]))) {
+      if (arr.indexOf(n) !== -1) break;
+      arr.push(n);
+    }
+    return arr;
+  }
+
+  var layoutQueued = false;
+  function queueLayout() {
+    if (layoutQueued) return;
+    layoutQueued = true;
+    requestAnimationFrame(function () { layoutQueued = false; layout(); });
+  }
+
+  function layout() {
+    index();
+    cards.forEach(function (c) { if (c.above && !byId[c.above]) c.above = null; });
+    cards.filter(function (c) { return !c.above; }).forEach(function (h) {
+      var chain = chainFrom(h);
+      var y = h.y;
+      chain.forEach(function (c, i) {
+        var el = els[c.id];
+        if (!el) return;
+        el.style.left = h.x + "px";
+        el.style.top = y + "px";
+        el.classList.toggle("has-above", i > 0);
+        el.classList.toggle("has-below", i < chain.length - 1);
+        c._x = h.x;
+        c._y = y;
+        c._h = el.offsetHeight;
+        y += el.offsetHeight - 1;
+      });
+    });
+    updateCounter();
+  }
+
+  function getLists() {
+    index();
+    var lists = [];
+    cards.filter(function (c) { return !c.above; }).forEach(function (h) {
+      var chain = chainFrom(h);
+      if (chain.length >= 2) lists.push(chain);
+    });
+    lists.sort(function (a, b) { return (a[0].y - b[0].y) || (a[0].x - b[0].x); });
+    return lists;
+  }
+
+  function updateCounter() {
+    var normal = cards.filter(function (c) { return !c.special; });
+    var inLists = normal.filter(function (c) { return c.above || nextOf(c); }).length;
+    counterEl.textContent = normal.length + (normal.length === 1 ? " card, " : " cards, ") + inLists + " in lists";
+    exportBtn.style.display = getLists().length ? "" : "none";
+  }
+
+  /* ---------- stacking while dragging ---------- */
+  var pendingKey = null, armedId = null, armTimer = null;
+
+  function findCandidate(group) {
+    var head = group[0];
+    var inGroup = {};
+    group.forEach(function (c) { inGroup[c.id] = true; });
+    var best = null, bd = 1e9;
+    cards.forEach(function (t) {
+      if (inGroup[t.id] || t._y === undefined) return;
+      var ddx = Math.abs(head.x - t._x);
+      var ddy = Math.abs(head.y - (t._y + t._h - 1));
+      if (ddx < 110 && ddy < 36) {
+        var d = ddx + ddy * 2;
+        if (d < bd) { bd = d; best = t; }
+      }
+    });
+    return best;
+  }
+
+  function showIndicator(t, armed) {
+    indicator.style.display = "block";
+    indicator.style.left = t._x + "px";
+    indicator.style.top = (t._y + t._h - 1) + "px";
+    indicator.style.zIndex = topZ + 5;
+    indicator.classList.toggle("armed", !!armed);
+  }
+
+  function setCandidate(t) {
+    var key = t ? t.id : null;
+    if (key === pendingKey) return;
+    clearTimeout(armTimer);
+    armedId = null;
+    pendingKey = key;
+    if (!t) { indicator.style.display = "none"; return; }
+    showIndicator(t, false);
+    armTimer = setTimeout(function () {
+      armedId = t.id;
+      showIndicator(t, true);
+    }, 400);
+  }
+
+  function resetCandidate() {
+    clearTimeout(armTimer);
+    armedId = null;
+    pendingKey = null;
+    indicator.style.display = "none";
+  }
+
+  function combine(group, target) {
+    var head = group[0], tail = group[group.length - 1];
+    var nxt = nextOf(target);
+    if (nxt && group.indexOf(nxt) === -1) nxt.above = tail.id;
+    head.above = target.id;
+  }
+
+  /* ---------- card rendering ---------- */
+  function autoGrow(ta) {
+    ta.style.height = "auto";
+    ta.style.height = Math.max(ta.classList.contains("idle") ? 0 : 60, ta.scrollHeight) + "px";
+  }
+
+  var ro = (typeof ResizeObserver !== "undefined") ? new ResizeObserver(queueLayout) : null;
+
+  function removeCard(data) {
+    var nxt = nextOf(data);
+    if (nxt) {
+      if (!data.above) { nxt.x = data.x; nxt.y = data.y; }
+      nxt.above = data.above || null;
+    }
+    cards = cards.filter(function (c) { return c.id !== data.id; });
+    if (els[data.id]) els[data.id].remove();
+    delete els[data.id];
+    layout();
+    save();
+  }
+
+  function render(data) {
+    var el = document.createElement("div");
+    el.className = "card" + (data.special ? " special" : "");
+    el.style.left = (data.x || 0) + "px";
+    el.style.top = (data.y || 0) + "px";
+    el.style.zIndex = data.z || ++topZ;
+    if (data.z && data.z > topZ) topZ = data.z;
+    els[data.id] = el;
+
+    var grip = document.createElement("div");
+    grip.className = "grip";
+    var handle = document.createElement("span");
+    handle.className = "handle";
+    handle.title = "Drag";
+    grip.appendChild(handle);
+    var del = document.createElement("button");
+    del.className = "del";
+    del.title = "Delete card";
+    del.innerHTML = "&times;";
+    grip.appendChild(del);
+
+    var body = document.createElement("div");
+    body.className = "body";
+
+    var title = document.createElement("input");
+    title.className = "title";
+    title.type = "text";
+    title.value = data.title || "";
+
+    var slot = document.createElement("div");
+
+    body.appendChild(title);
+    body.appendChild(slot);
+    el.appendChild(grip);
+    el.appendChild(body);
+    workspace.appendChild(el);
+    if (ro) ro.observe(el);
+
+    function showButton() {
+      slot.innerHTML = "";
+      var b = document.createElement("button");
+      b.className = "add-text";
+      b.textContent = "+";
+      b.title = "Add text";
+      b.addEventListener("click", function () {
+        data.text = data.text || "";
+        showText(true);
+      });
+      slot.appendChild(b);
+    }
+
+    function showText(focus) {
+      slot.innerHTML = "";
+      var ta = document.createElement("textarea");
+      ta.className = "details";
+      ta.value = data.text || "";
+      ta.addEventListener("input", function () {
+        data.text = ta.value;
+        autoGrow(ta);
+        save();
+      });
+      ta.addEventListener("blur", function () {
+        if (!ta.value.trim()) { data.text = null; showButton(); save(); return; }
+        ta.classList.add("idle");
+        autoGrow(ta);
+      });
+      ta.addEventListener("focus", function () {
+        ta.classList.remove("idle");
+        autoGrow(ta);
+      });
+      slot.appendChild(ta);
+      if (!focus) ta.classList.add("idle");
+      autoGrow(ta);
+      if (focus) ta.focus();
+    }
+
+    if (typeof data.text === "string") showText(false); else showButton();
+
+    title.addEventListener("input", function () { data.title = title.value; save(); });
+
+    del.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
+    del.addEventListener("click", function () { removeCard(data); });
+
+    el.addEventListener("pointerdown", function () {
+      data.z = ++topZ;
+      el.style.zIndex = data.z;
+    });
+
+    grip.addEventListener("pointerdown", function (e) {
+      if (e.button !== undefined && e.button !== 0) return;
+      if (data.above && !(e.target.closest && e.target.closest(".handle"))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      grip.setPointerCapture(e.pointerId);
+      var sx = e.clientX, sy = e.clientY;
+      var started = false, group = [], ox = 0, oy = 0;
+
+      function begin() {
+        started = true;
+        if (data.above) {
+          var cx = el.offsetLeft, cy = el.offsetTop;
+          var nxt = nextOf(data);
+          if (nxt) nxt.above = data.above;
+          data.above = null;
+          data.x = cx;
+          data.y = cy;
+        }
+        group = chainFrom(data);
+        ox = data.x;
+        oy = data.y;
+        group.forEach(function (c) {
+          els[c.id].classList.add("dragging");
+          c.z = ++topZ;
+          els[c.id].style.zIndex = c.z;
+        });
+        layout();
+      }
+
+      function move(ev) {
+        var dx = ev.clientX - sx, dy = ev.clientY - sy;
+        if (!started) {
+          if (Math.abs(dx) + Math.abs(dy) < 5) return;
+          begin();
+        }
+        data.x = clamp(ox + dx, 0, workspace.offsetWidth - CARD_W);
+        data.y = clamp(oy + dy, 0, workspace.offsetHeight - 60);
+        layout();
+        setCandidate(findCandidate(group));
+      }
+
+      function up() {
+        grip.removeEventListener("pointermove", move);
+        grip.removeEventListener("pointerup", up);
+        grip.removeEventListener("pointercancel", up);
+        if (!started) return;
+        var target = armedId ? byId[armedId] : null;
+        resetCandidate();
+        if (target) combine(group, target);
+        group.forEach(function (c) { if (els[c.id]) els[c.id].classList.remove("dragging"); });
+        layout();
+        save();
+      }
+
+      grip.addEventListener("pointermove", move);
+      grip.addEventListener("pointerup", up);
+      grip.addEventListener("pointercancel", up);
+    });
+
+    return el;
+  }
+
+  function addCard(x, y, focusTitle, special) {
+    var data = { id: uid(), x: x, y: y, title: "", text: null, above: null, z: ++topZ };
+    if (special) data.special = true;
+    cards.push(data);
+    var el = render(data);
+    layout();
+    if (focusTitle) el.querySelector(".title").focus();
+    save();
+  }
+
+  function addFromButton(special) {
+    var offset = (cards.length % 8) * 24;
+    var x = viewport.scrollLeft + viewport.clientWidth / 2 - 120 + offset;
+    var y = viewport.scrollTop + viewport.clientHeight / 2 - 60 + offset;
+    addCard(Math.max(0, x), Math.max(0, y), true, special);
+  }
+  document.getElementById("addBtn").addEventListener("click", function () { addFromButton(false); });
+  document.getElementById("addSpecialBtn").addEventListener("click", function () { addFromButton(true); });
+
+  workspace.addEventListener("dblclick", function (e) {
+    if (e.target !== workspace) return;
+    var r = workspace.getBoundingClientRect();
+    addCard(Math.max(0, e.clientX - r.left - 120), Math.max(0, e.clientY - r.top - 10), true, false);
+  });
+
+  workspace.addEventListener("pointerdown", function (e) {
+    if (e.target !== workspace || (e.button !== undefined && e.button !== 0)) return;
+    var sx = e.clientX, sy = e.clientY, sl = viewport.scrollLeft, st = viewport.scrollTop;
+    viewport.classList.add("panning");
+    workspace.setPointerCapture(e.pointerId);
+    function move(ev) {
+      viewport.scrollLeft = sl - (ev.clientX - sx);
+      viewport.scrollTop = st - (ev.clientY - sy);
+    }
+    function up() {
+      viewport.classList.remove("panning");
+      workspace.removeEventListener("pointermove", move);
+      workspace.removeEventListener("pointerup", up);
+      workspace.removeEventListener("pointercancel", up);
+      save();
+    }
+    workspace.addEventListener("pointermove", move);
+    workspace.addEventListener("pointerup", up);
+    workspace.addEventListener("pointercancel", up);
+  });
+
+  viewport.addEventListener("scroll", function () {
+    clearTimeout(viewport._t);
+    viewport._t = setTimeout(save, 300);
+  });
+
+  /* ---------- export ---------- */
+  var FONT = 'system-ui, -apple-system, "Segoe UI", Arial, sans-serif';
+
+  function renderList(list, W, H, o) {
+    var probe = document.createElement("canvas").getContext("2d");
+    var m = Math.round(W * 0.09), cw = W - 2 * m, limit = H - 2 * m;
+
+    function wrap(text, font, maxW) {
+      probe.font = font;
+      var out = [];
+      String(text).split("\n").forEach(function (par) {
+        var words = par.split(/\s+/).filter(Boolean), line = "";
+        words.forEach(function (w) {
+          var t = line ? line + " " + w : w;
+          if (probe.measureText(t).width > maxW && line) { out.push(line); line = w; } else line = t;
+        });
+        out.push(line);
+      });
+      return out;
+    }
+
+    function build(S) {
+      var rows = [], f;
+      var tS = Math.round(S * 1.5);
+      f = "700 " + tS + "px " + FONT;
+      wrap(list.title || "Untitled list", f, cw).forEach(function (t) {
+        rows.push({ t: t, f: f, c: o.ink, x: m, h: Math.round(tS * 1.2), gap: 0 });
+      });
+      if (list.sub && list.sub.trim()) {
+        var sS = Math.round(S * 0.7);
+        f = "400 " + sS + "px " + FONT;
+        wrap(list.sub, f, cw).forEach(function (t, i) {
+          rows.push({ t: t, f: f, c: o.soft, x: m, h: Math.round(sS * 1.35), gap: i ? 0 : Math.round(S * 0.25) });
+        });
+      }
+      rows.push({ rule: true, h: Math.round(S * 0.12), gap: Math.round(S * 0.5) });
+      var n = 0;
+      probe.font = "500 " + S + "px " + FONT;
+      var numW = probe.measureText("00.").width + S * 0.4;
+      list.items.forEach(function (it) {
+        var ttl = (it.title || "").trim() || "Untitled", det = (it.text || "").trim();
+        if (it.special) {
+          var hS = Math.round(S * 1.1);
+          f = "700 " + hS + "px " + FONT;
+          wrap(ttl, f, cw).forEach(function (t, i) {
+            rows.push({ t: t, f: f, c: o.ink, x: m, h: Math.round(hS * 1.25), gap: i ? 0 : Math.round(S * 0.9) });
+          });
+          return;
+        }
+        n++;
+        f = "500 " + S + "px " + FONT;
+        wrap(ttl, f, cw - numW).forEach(function (t, i) {
+          rows.push({ t: t, f: f, c: o.ink, x: m + numW, h: Math.round(S * 1.3), gap: i ? 0 : Math.round(S * 0.55), num: i ? null : (n + ".") , numX: m });
+        });
+        if (det) {
+          var dS = Math.round(S * 0.7);
+          f = "400 " + dS + "px " + FONT;
+          wrap(det, f, cw - numW).forEach(function (t, i) {
+            rows.push({ t: t, f: f, c: o.soft, x: m + numW, h: Math.round(dS * 1.35), gap: i ? 0 : Math.round(S * 0.1) });
+          });
+        }
+      });
+      return rows;
+    }
+
+    function total(rows) {
+      var y = 0;
+      rows.forEach(function (r, i) { y += (i ? r.gap : 0) + r.h; });
+      return y;
+    }
+
+    var chosen = null, S;
+    for (S = o.max; S >= o.min; S -= 2) {
+      var r = build(S);
+      if (total(r) <= limit) { chosen = r; break; }
+    }
+    if (!chosen) { S = o.min; chosen = build(o.min); }
+
+    var pages = [[]], y = 0;
+    chosen.forEach(function (r) {
+      var first = pages[pages.length - 1].length === 0;
+      var need = (first ? 0 : r.gap) + r.h;
+      if (!first && y + need > limit) {
+        pages.push([]);
+        y = 0;
+        need = r.h;
+        first = true;
+      }
+      r.y = y + (first ? 0 : r.gap);
+      y += need;
+      pages[pages.length - 1].push(r);
+    });
+
+    return pages.map(function (rows, pi) {
+      var cv = document.createElement("canvas");
+      cv.width = W; cv.height = H;
+      var ctx = cv.getContext("2d");
+      ctx.fillStyle = o.bg;
+      ctx.fillRect(0, 0, W, H);
+      ctx.textBaseline = "top";
+      rows.forEach(function (r) {
+        if (r.rule) {
+          ctx.fillStyle = o.rule;
+          ctx.fillRect(m, m + r.y, Math.round(W * 0.16), Math.max(3, r.h));
+          return;
+        }
+        ctx.font = r.f;
+        ctx.fillStyle = r.c;
+        ctx.fillText(r.t, r.x, m + r.y);
+        if (r.num) { ctx.fillText(r.num, r.numX, m + r.y); }
+      });
+      if (pages.length > 1) {
+        ctx.font = "400 " + Math.round(S * 0.5) + "px " + FONT;
+        ctx.fillStyle = o.soft;
+        ctx.textAlign = "right";
+        ctx.fillText((list.title || "Untitled list") + "  " + (pi + 1) + "/" + pages.length, W - m, H - m * 0.6);
+        ctx.textAlign = "left";
+      }
+      return cv;
+    });
+  }
+
+  function toJpegBlob(cv) {
+    return new Promise(function (res) { cv.toBlob(res, "image/jpeg", 0.92); });
+  }
+
+  function buildPdf(pages) {
+    var enc = new TextEncoder(), parts = [], offsets = [], pos = 0;
+    function push(x) {
+      var b = (typeof x === "string") ? enc.encode(x) : x;
+      parts.push(b);
+      pos += b.length;
+    }
+    function obj(num, fn) {
+      offsets[num] = pos;
+      push(num + " 0 obj\n");
+      fn();
+      push("endobj\n");
+    }
+    var n = pages.length, kids = [];
+    for (var i = 0; i < n; i++) kids.push((5 + 3 * i) + " 0 R");
+    push("%PDF-1.4\n");
+    obj(1, function () { push("<< /Type /Catalog /Pages 2 0 R >>\n"); });
+    obj(2, function () { push("<< /Type /Pages /Kids [" + kids.join(" ") + "] /Count " + n + " >>\n"); });
+    pages.forEach(function (j, i) {
+      var im = 3 + 3 * i, ct = 4 + 3 * i, pg = 5 + 3 * i;
+      obj(im, function () {
+        push("<< /Type /XObject /Subtype /Image /Width " + j.w + " /Height " + j.h +
+          " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + j.bytes.length + " >>\nstream\n");
+        push(j.bytes);
+        push("\nendstream\n");
+      });
+      var content = "q 612 0 0 792 0 0 cm /Im0 Do Q";
+      obj(ct, function () { push("<< /Length " + content.length + " >>\nstream\n" + content + "\nendstream\n"); });
+      obj(pg, function () {
+        push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents " + ct +
+          " 0 R /Resources << /XObject << /Im0 " + im + " 0 R >> >> >>\n");
+      });
+    });
+    var size = 3 + 3 * n, xref = pos;
+    push("xref\n0 " + size + "\n");
+    push("0000000000 65535 f \n");
+    for (var k = 1; k < size; k++) push(String(offsets[k]).padStart(10, "0") + " 00000 n \n");
+    push("trailer\n<< /Size " + size + " /Root 1 0 R >>\nstartxref\n" + xref + "\n%%EOF");
+    return new Blob(parts, { type: "application/pdf" });
+  }
+
+  function download(blob, name) {
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 3000);
+  }
+  function safeName(s, fallback) {
+    var t = String(s || "").replace(/[^\p{L}\p{N} ._-]/gu, "").trim();
+    return t || fallback;
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function listData(chain) {
+    return {
+      title: chain[0].title,
+      sub: chain[0].text,
+      items: chain.slice(1)
+    };
+  }
+
+  document.getElementById("saveBtn").addEventListener("click", function () {
+    var json = stateJson();
+    var clone = document.documentElement.cloneNode(true);
+    Array.prototype.forEach.call(clone.querySelectorAll("#workspace .card"), function (n) { n.remove(); });
+    var ind = clone.querySelector("#dropIndicator");
+    ind.removeAttribute("style");
+    ind.className = "";
+    clone.querySelector("#modal").setAttribute("hidden", "");
+    clone.querySelector("#seed").textContent = json.replace(/</g, "\\u003c");
+    download(new Blob(["<!DOCTYPE html>\n" + clone.outerHTML], { type: "text/html" }), "index.html");
+  });
+
+  var modal = document.getElementById("modal");
+  var pickBox = document.getElementById("pickList");
+  var errEl = document.getElementById("exportErr");
+  var currentLists = [];
+
+  function radioVal(name) { return document.querySelector('input[name="' + name + '"]:checked').value; }
+
+  exportBtn.addEventListener("click", function () {
+    currentLists = getLists();
+    if (!currentLists.length) return;
+    pickBox.innerHTML = "";
+    currentLists.forEach(function (chain, i) {
+      var lab = document.createElement("label");
+      var cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = true;
+      cb.value = i;
+      lab.appendChild(cb);
+      var name = (chain[0].title || "").trim() || "Untitled list";
+      lab.appendChild(document.createTextNode(" " + name + " (" + (chain.length - 1) + ")"));
+      pickBox.appendChild(lab);
+    });
+    errEl.textContent = "";
+    pickBox.hidden = radioVal("scope") !== "pick";
+    modal.hidden = false;
+  });
+
+  Array.prototype.forEach.call(document.querySelectorAll('input[name="scope"]'), function (r) {
+    r.addEventListener("change", function () { pickBox.hidden = radioVal("scope") !== "pick"; errEl.textContent = ""; });
+  });
+  document.getElementById("cancelExport").addEventListener("click", function () { modal.hidden = true; });
+  modal.addEventListener("pointerdown", function (e) { if (e.target === modal) modal.hidden = true; });
+
+  document.getElementById("doExport").addEventListener("click", async function () {
+    var chosen = currentLists;
+    if (radioVal("scope") === "pick") {
+      chosen = [];
+      Array.prototype.forEach.call(pickBox.querySelectorAll("input"), function (cb) {
+        if (cb.checked) chosen.push(currentLists[+cb.value]);
+      });
+    }
+    if (!chosen.length) { errEl.textContent = "Select at least one list."; return; }
+    var fmt = radioVal("fmt");
+    var btn = this;
+    btn.disabled = true;
+    try {
+      if (fmt === "jpg") {
+        var used = {};
+        for (var i = 0; i < chosen.length; i++) {
+          var ld = listData(chosen[i]);
+          var canv = renderList(ld, 1080, 1920, { bg: "#f4f3ee", ink: "#463f3a", soft: "#8a817c", rule: "#e0afa0", max: 58, min: 34 });
+          var base = safeName(ld.title, "List");
+          used[base] = (used[base] || 0) + 1;
+          if (used[base] > 1) base += " " + used[base];
+          for (var p = 0; p < canv.length; p++) {
+            var blob = await toJpegBlob(canv[p]);
+            download(blob, base + (canv.length > 1 ? " page " + (p + 1) : "") + ".jpg");
+            await sleep(350);
+          }
+        }
+      } else {
+        var pages = [];
+        for (var k = 0; k < chosen.length; k++) {
+          var cvs = renderList(listData(chosen[k]), 1700, 2200, { bg: "#ffffff", ink: "#463f3a", soft: "#8a817c", rule: "#e0afa0", max: 46, min: 30 });
+          for (var q = 0; q < cvs.length; q++) {
+            var jb = await toJpegBlob(cvs[q]);
+            var buf = await jb.arrayBuffer();
+            pages.push({ bytes: new Uint8Array(buf), w: 1700, h: 2200 });
+          }
+        }
+        var name = chosen.length === 1 ? safeName(listData(chosen[0]).title, "Set list") : "Set lists";
+        download(buildPdf(pages), name + ".pdf");
+      }
+      modal.hidden = true;
+    } catch (e) {
+      errEl.textContent = "Export failed. Try again.";
+    }
+    btn.disabled = false;
+  });
+
+  /* ---------- init ---------- */
+  var saved = load();
+  if (saved && saved.cards && saved.cards.length) {
+    cards = saved.cards;
+    cards.forEach(render);
+    layout();
+    viewport.scrollLeft = saved.scrollX || 0;
+    viewport.scrollTop = saved.scrollY || 0;
+  } else {
+    var welcome = {
+      id: uid(), x: 80, y: 80, above: null, z: ++topZ,
+      title: "Welcome",
+      text: "Drag me by the bar on top. Hold a card under another to stack them into a list."
+    };
+    cards.push(welcome);
+    render(welcome);
+    layout();
+    save();
+  }
+  window.addEventListener("load", layout);
+})();
+</script>
+
+
+</body></html>
