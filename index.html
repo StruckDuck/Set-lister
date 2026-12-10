@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <title>Card Workspace</title>
 <style>
   :root {
@@ -35,8 +35,9 @@
   }
   #viewport.panning { cursor: grabbing; }
 
+  #sizer { position: relative; width: 4000px; height: 3000px; }
   #workspace {
-    position: relative; width: 4000px; height: 3000px;
+    position: absolute; left: 0; top: 0; width: 4000px; height: 3000px;
     background-image: radial-gradient(var(--grey-olive) 1.2px, transparent 1.2px);
     background-size: 28px 28px;
   }
@@ -111,7 +112,19 @@
   }
   #dropIndicator.armed { background: var(--powder-blush); border: 1px solid var(--taupe); box-shadow: 0 0 0 4px rgba(224,175,160,.55); height: 8px; margin-top: -4px; }
 
-  #workspace, #toolbar button { touch-action: manipulation; }
+  #viewport { touch-action: none; }
+  #workspace { transform-origin: 0 0; }
+  #toolbar button { touch-action: manipulation; }
+  #zoomCtl {
+    position: fixed; right: 12px; bottom: 12px; z-index: 100000; display: flex;
+    background: var(--taupe); border-radius: 8px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,.3);
+  }
+  #zoomCtl button {
+    border: 0; background: transparent; color: var(--parchment); font-size: 18px; line-height: 1;
+    padding: 10px 14px; cursor: pointer; touch-action: manipulation;
+  }
+  #zoomCtl button#zLabel { font-size: 13px; min-width: 58px; border-left: 1px solid var(--grey-olive); border-right: 1px solid var(--grey-olive); }
+  #zoomCtl button:hover { background: var(--grey-olive); }
   .lg { display: inline; }
   @media (max-width: 640px) {
     #toolbar { padding: 8px 10px; gap: 8px; }
@@ -157,7 +170,15 @@
 </div>
 
 <div id="viewport">
-  <div id="workspace"></div>
+  <div id="sizer">
+    <div id="workspace"></div>
+  </div>
+</div>
+
+<div id="zoomCtl">
+  <button id="zOut" aria-label="Zoom out">&minus;</button>
+  <button id="zLabel" aria-label="Reset zoom">100%</button>
+  <button id="zIn" aria-label="Zoom in">+</button>
 </div>
 
 <div id="modal" hidden>
@@ -196,6 +217,8 @@
   var els = {};
   var byId = {};
   var topZ = 1;
+  var scale = 1;
+  var pinchUsed = false;
 
   var indicator = document.createElement("div");
   indicator.id = "dropIndicator";
@@ -220,6 +243,7 @@
       cards: cards,
       scrollX: viewport.scrollLeft,
       scrollY: viewport.scrollTop,
+      zoom: scale,
       savedAt: Date.now()
     }, function (k, v) { return (k.charAt(0) === "_") ? undefined : v; });
   }
@@ -489,13 +513,14 @@
       }
 
       function move(ev) {
+        if (pinchUsed) return;
         var dx = ev.clientX - sx, dy = ev.clientY - sy;
         if (!started) {
           if (Math.abs(dx) + Math.abs(dy) < 5) return;
           begin();
         }
-        data.x = clamp(ox + dx, 0, workspace.offsetWidth - CARD_W);
-        data.y = clamp(oy + dy, 0, workspace.offsetHeight - 60);
+        data.x = clamp(ox + dx / scale, 0, workspace.offsetWidth - CARD_W);
+        data.y = clamp(oy + dy / scale, 0, workspace.offsetHeight - 60);
         layout();
         setCandidate(findCandidate(group));
       }
@@ -533,8 +558,8 @@
 
   function addFromButton(special) {
     var offset = (cards.length % 8) * 24;
-    var x = viewport.scrollLeft + viewport.clientWidth / 2 - 120 + offset;
-    var y = viewport.scrollTop + viewport.clientHeight / 2 - 60 + offset;
+    var x = (viewport.scrollLeft + viewport.clientWidth / 2) / scale - 120 + offset;
+    var y = (viewport.scrollTop + viewport.clientHeight / 2) / scale - 60 + offset;
     addCard(Math.max(0, x), Math.max(0, y), true, special);
   }
   document.getElementById("addBtn").addEventListener("click", function () { addFromButton(false); });
@@ -558,6 +583,7 @@
     viewport.classList.add("panning");
     workspace.setPointerCapture(e.pointerId);
     function move(ev) {
+      if (pinchUsed) return;
       viewport.scrollLeft = sl - (ev.clientX - sx);
       viewport.scrollTop = st - (ev.clientY - sy);
     }
@@ -566,9 +592,9 @@
       workspace.removeEventListener("pointermove", move);
       workspace.removeEventListener("pointerup", end);
       workspace.removeEventListener("pointercancel", end);
-      if (ev.type === "pointerup" && !wasTyping && Math.abs(ev.clientX - sx) < 6 && Math.abs(ev.clientY - sy) < 6) {
+      if (ev.type === "pointerup" && !wasTyping && !pinchUsed && Math.abs(ev.clientX - sx) < 6 && Math.abs(ev.clientY - sy) < 6) {
         var r = workspace.getBoundingClientRect();
-        addCard(Math.max(0, ev.clientX - r.left - CARD_W / 2), Math.max(0, ev.clientY - r.top - 20), true, false);
+        addCard(Math.max(0, (ev.clientX - r.left) / scale - CARD_W / 2), Math.max(0, (ev.clientY - r.top) / scale - 20), true, false);
       } else {
         save();
       }
@@ -582,6 +608,89 @@
     clearTimeout(viewport._t);
     viewport._t = setTimeout(save, 300);
   });
+
+  /* ---------- zoom ---------- */
+  var MIN_Z = 0.25, MAX_Z = 2;
+  var zLabel = document.getElementById("zLabel");
+  var sizer = document.getElementById("sizer");
+
+  function setScaleRaw(v) {
+    scale = clamp(v, MIN_Z, MAX_Z);
+    workspace.style.transform = scale === 1 ? "" : "scale(" + scale + ")";
+    sizer.style.width = Math.round(4000 * scale) + "px";
+    sizer.style.height = Math.round(3000 * scale) + "px";
+    zLabel.textContent = Math.round(scale * 100) + "%";
+  }
+  // Zoom so the workspace point (wx, wy) sits under screen point (cx, cy)
+  function zoomAround(v, wx, wy, cx, cy) {
+    setScaleRaw(v);
+    var r = viewport.getBoundingClientRect();
+    viewport.scrollLeft = wx * scale - (cx - r.left);
+    viewport.scrollTop = wy * scale - (cy - r.top);
+  }
+  function zoomAtScreen(v, cx, cy) {
+    var r = viewport.getBoundingClientRect();
+    var wx = (viewport.scrollLeft + cx - r.left) / scale;
+    var wy = (viewport.scrollTop + cy - r.top) / scale;
+    zoomAround(v, wx, wy, cx, cy);
+    save();
+  }
+  function zoomCenter(v) {
+    var r = viewport.getBoundingClientRect();
+    zoomAtScreen(v, r.left + r.width / 2, r.top + r.height / 2);
+  }
+  document.getElementById("zIn").addEventListener("click", function () { zoomCenter(scale * 1.25); });
+  document.getElementById("zOut").addEventListener("click", function () { zoomCenter(scale / 1.25); });
+  zLabel.addEventListener("click", function () { zoomCenter(1); });
+
+  viewport.addEventListener("wheel", function (e) {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    zoomAtScreen(scale * Math.exp(-e.deltaY * 0.01), e.clientX, e.clientY);
+  }, { passive: false });
+
+  var touches = {}, pinch = null;
+  function touchIds() { return Object.keys(touches); }
+  function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y) || 1; }
+
+  viewport.addEventListener("pointerdown", function (e) {
+    if (e.pointerType !== "touch") return;
+    touches[e.pointerId] = { x: e.clientX, y: e.clientY };
+    var ids = touchIds();
+    if (ids.length === 1) pinchUsed = false;
+    if (ids.length === 2) {
+      var a = touches[ids[0]], b = touches[ids[1]];
+      var mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      var r = viewport.getBoundingClientRect();
+      pinch = {
+        d: dist(a, b), s: scale,
+        wx: (viewport.scrollLeft + mx - r.left) / scale,
+        wy: (viewport.scrollTop + my - r.top) / scale
+      };
+      pinchUsed = true;
+    }
+  }, true);
+
+  viewport.addEventListener("pointermove", function (e) {
+    if (!touches[e.pointerId]) return;
+    touches[e.pointerId] = { x: e.clientX, y: e.clientY };
+    if (!pinch) return;
+    var ids = touchIds();
+    if (ids.length < 2) return;
+    var a = touches[ids[0]], b = touches[ids[1]];
+    zoomAround(pinch.s * dist(a, b) / pinch.d, pinch.wx, pinch.wy, (a.x + b.x) / 2, (a.y + b.y) / 2);
+  }, true);
+
+  function touchEnd(e) {
+    if (!touches[e.pointerId]) return;
+    delete touches[e.pointerId];
+    if (touchIds().length < 2) {
+      if (pinch) save();
+      pinch = null;
+    }
+  }
+  viewport.addEventListener("pointerup", touchEnd, true);
+  viewport.addEventListener("pointercancel", touchEnd, true);
 
   /* ---------- export ---------- */
   var FONT = 'system-ui, -apple-system, "Segoe UI", Arial, sans-serif';
@@ -819,6 +928,7 @@
       topZ = 1;
       cards.forEach(render);
       layout();
+      setScaleRaw(obj.zoom || 1);
       viewport.scrollLeft = obj.scrollX || 0;
       viewport.scrollTop = obj.scrollY || 0;
       save();
@@ -932,6 +1042,7 @@
     cards = saved.cards;
     cards.forEach(render);
     layout();
+    setScaleRaw(saved.zoom || 1);
     viewport.scrollLeft = saved.scrollX || 0;
     viewport.scrollTop = saved.scrollY || 0;
   } else {
