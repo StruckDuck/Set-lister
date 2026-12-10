@@ -16,8 +16,8 @@
   html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--taupe); }
 
   #toolbar {
-    position: fixed; top: 0; left: 0; right: 0; height: 52px; z-index: 100000;
-    display: flex; align-items: center; gap: 12px; padding: 0 16px;
+    position: fixed; top: 0; left: 0; right: 0; min-height: 52px; z-index: 100000;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 16px;
     background: var(--taupe); color: var(--parchment); box-shadow: 0 2px 8px rgba(0,0,0,.25);
   }
   #toolbar button {
@@ -111,6 +111,19 @@
   }
   #dropIndicator.armed { background: var(--powder-blush); border: 1px solid var(--taupe); box-shadow: 0 0 0 4px rgba(224,175,160,.55); height: 8px; margin-top: -4px; }
 
+  #workspace, #toolbar button { touch-action: manipulation; }
+  .lg { display: inline; }
+  @media (max-width: 640px) {
+    #toolbar { padding: 8px 10px; gap: 8px; }
+    #toolbar .lg, #toolbar .hint { display: none; }
+    #toolbar button { padding: 10px 12px; }
+    #toolbar .right { gap: 10px; width: 100%; justify-content: space-between; margin-left: 0; }
+    #counter { font-size: 13px; }
+  }
+  @media (pointer: coarse) {
+    .details, .title { font-size: 16px; }
+  }
+
   #modal { position: fixed; inset: 0; z-index: 200000; background: rgba(70,63,58,.6); display: flex; align-items: center; justify-content: center; }
   #modal[hidden], #scopeSet[hidden] { display: none; }
   #modal .box {
@@ -133,12 +146,12 @@
 <body>
 
 <div id="toolbar">
-  <button id="addBtn">+ Add card</button>
-  <button id="addSpecialBtn">+ Add header card</button>
-  <span class="hint">Drag the background to pan. Pause a card under another to stack it.</span>
+  <button id="addBtn">+ <span class="lg">Add </span>card</button>
+  <button id="addSpecialBtn">+ <span class="lg">Add </span>header<span class="lg"> card</span></button>
+  <span class="hint">Tap the background to add a card. Drag it to pan. Pause a card under another to stack it.</span>
   <div class="right">
     <span id="counter"></span>
-    <button id="importBtn">Import workspace</button>
+    <button id="importBtn">Import<span class="lg"> workspace</span></button>
     <button id="exportBtn">Export</button>
   </div>
 </div>
@@ -527,14 +540,20 @@
   document.getElementById("addBtn").addEventListener("click", function () { addFromButton(false); });
   document.getElementById("addSpecialBtn").addEventListener("click", function () { addFromButton(true); });
 
-  workspace.addEventListener("dblclick", function (e) {
-    if (e.target !== workspace) return;
-    var r = workspace.getBoundingClientRect();
-    addCard(Math.max(0, e.clientX - r.left - 120), Math.max(0, e.clientY - r.top - 10), true, false);
-  });
+  function isTyping() {
+    var a = document.activeElement;
+    return !!(a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA"));
+  }
+
+  var typingBeforeTap = false;
+  document.addEventListener("pointerdown", function (e) {
+    typingBeforeTap = isTyping();
+    if (isTyping() && !(e.target.closest && e.target.closest("input, textarea"))) document.activeElement.blur();
+  }, true);
 
   workspace.addEventListener("pointerdown", function (e) {
     if (e.target !== workspace || (e.button !== undefined && e.button !== 0)) return;
+    var wasTyping = typingBeforeTap;
     var sx = e.clientX, sy = e.clientY, sl = viewport.scrollLeft, st = viewport.scrollTop;
     viewport.classList.add("panning");
     workspace.setPointerCapture(e.pointerId);
@@ -542,16 +561,21 @@
       viewport.scrollLeft = sl - (ev.clientX - sx);
       viewport.scrollTop = st - (ev.clientY - sy);
     }
-    function up() {
+    function end(ev) {
       viewport.classList.remove("panning");
       workspace.removeEventListener("pointermove", move);
-      workspace.removeEventListener("pointerup", up);
-      workspace.removeEventListener("pointercancel", up);
-      save();
+      workspace.removeEventListener("pointerup", end);
+      workspace.removeEventListener("pointercancel", end);
+      if (ev.type === "pointerup" && !wasTyping && Math.abs(ev.clientX - sx) < 6 && Math.abs(ev.clientY - sy) < 6) {
+        var r = workspace.getBoundingClientRect();
+        addCard(Math.max(0, ev.clientX - r.left - CARD_W / 2), Math.max(0, ev.clientY - r.top - 20), true, false);
+      } else {
+        save();
+      }
     }
     workspace.addEventListener("pointermove", move);
-    workspace.addEventListener("pointerup", up);
-    workspace.addEventListener("pointercancel", up);
+    workspace.addEventListener("pointerup", end);
+    workspace.addEventListener("pointercancel", end);
   });
 
   viewport.addEventListener("scroll", function () {
@@ -748,6 +772,12 @@
       items: chain.slice(1)
     };
   }
+
+  var toolbar = document.getElementById("toolbar");
+  function fitToolbar() { viewport.style.top = toolbar.offsetHeight + "px"; }
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(fitToolbar).observe(toolbar);
+  window.addEventListener("resize", fitToolbar);
+  fitToolbar();
 
   var hintEl = document.querySelector(".hint");
   var hintText = hintEl.textContent;
