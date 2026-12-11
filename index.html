@@ -215,6 +215,7 @@
       <legend>Format</legend>
       <label><input type="radio" name="fmt" value="pdf" checked> PDF (one file, letter pages)</label>
       <label><input type="radio" name="fmt" value="jpg"> JPG (one 9:16 vertical image per list)</label>
+      <label><input type="radio" name="fmt" value="lock"> Lock screen wallpaper (JPG, list starts under the clock)</label>
       <label><input type="radio" name="fmt" value="ws"> Workspace file (everything, to import on another device)</label>
     </fieldset>
     <fieldset id="scopeSet">
@@ -922,7 +923,9 @@
 
   function renderList(list, W, H, o) {
     var probe = document.createElement("canvas").getContext("2d");
-    var m = Math.round(W * 0.09), cw = W - 2 * m, limit = H - 2 * m;
+    var m = Math.round(W * 0.09), cw = W - 2 * m;
+    var top = (o.top != null) ? o.top : m;
+    var limit = ((o.bottom != null) ? o.bottom : H - m) - top;
 
     function wrap(text, font, maxW) {
       probe.font = font;
@@ -1019,6 +1022,18 @@
     }
     if (!chosen) { S = o.min; chosen = build(o.min); }
 
+    var shift = 0;
+    if (o.center) {
+      var minX = 1e9, maxR = 0;
+      chosen.forEach(function (r) {
+        if (r.rule) { minX = Math.min(minX, m); maxR = Math.max(maxR, m + Math.round(W * 0.16)); return; }
+        probe.font = r.f;
+        minX = Math.min(minX, r.num ? r.numX : r.x);
+        maxR = Math.max(maxR, r.x + probe.measureText(r.t).width);
+      });
+      shift = (W - (maxR - minX)) / 2 - minX;
+    }
+
     var pages = [[]], y = 0;
     chosen.forEach(function (r) {
       var first = pages[pages.length - 1].length === 0;
@@ -1044,19 +1059,19 @@
       rows.forEach(function (r) {
         if (r.rule) {
           ctx.fillStyle = o.rule;
-          ctx.fillRect(m, m + r.y, Math.round(W * 0.16), Math.max(3, r.h));
+          ctx.fillRect(m + shift, top + r.y, Math.round(W * 0.16), Math.max(3, r.h));
           return;
         }
         ctx.font = r.f;
         ctx.fillStyle = r.c;
-        ctx.fillText(r.t, r.x, m + r.y);
-        if (r.num) { ctx.fillText(r.num, r.numX, m + r.y); }
+        ctx.fillText(r.t, r.x + shift, top + r.y);
+        if (r.num) { ctx.fillText(r.num, r.numX + shift, top + r.y); }
       });
       if (pages.length > 1) {
         ctx.font = "400 " + Math.round(S * 0.5) + "px " + FONT;
         ctx.fillStyle = o.soft;
         ctx.textAlign = "right";
-        ctx.fillText((list.title || "Untitled list") + "  " + (pi + 1) + "/" + pages.length, W - m, H - m * 0.6);
+        ctx.fillText((list.title || "Untitled list") + "  " + (pi + 1) + "/" + pages.length, W - m, (o.bottom != null) ? o.bottom + H * 0.012 : H - m * 0.6);
         ctx.textAlign = "left";
       }
       return cv;
@@ -1279,12 +1294,15 @@
     var btn = this;
     btn.disabled = true;
     try {
-      if (fmt === "jpg") {
+      if (fmt === "jpg" || fmt === "lock") {
         var used = {}, outFiles = [];
         for (var i = 0; i < chosen.length; i++) {
           var ld = listData(chosen[i]);
-          var canv = renderList(ld, 1080, 1920, { bg: "#f4f3ee", ink: "#463f3a", soft: "#8a817c", rule: "#e0afa0", max: 58, min: 34 });
-          var base = safeName(ld.title, "List");
+          var pal = { bg: "#f4f3ee", ink: "#463f3a", soft: "#8a817c", rule: "#e0afa0" };
+          var canv = (fmt === "lock")
+            ? renderList(ld, 1284, 2778, Object.assign({ max: 64, min: 36, top: Math.round(2778 * 0.28), bottom: Math.round(2778 * 0.84), center: true }, pal))
+            : renderList(ld, 1080, 1920, Object.assign({ max: 58, min: 34 }, pal));
+          var base = safeName(ld.title, "List") + (fmt === "lock" ? " lock screen" : "");
           used[base] = (used[base] || 0) + 1;
           if (used[base] > 1) base += " " + used[base];
           for (var p = 0; p < canv.length; p++) {
