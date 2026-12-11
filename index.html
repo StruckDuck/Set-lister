@@ -422,7 +422,7 @@
       var chain = chainFrom(h);
       if (chain.length >= 2) lists.push(chain);
     });
-    lists.sort(function (a, b) { return (a[0].y - b[0].y) || (a[0].x - b[0].x); });
+    lists.sort(function (a, b) { return (a[0].x - b[0].x) || (a[0].y - b[0].y); });
     return lists;
   }
 
