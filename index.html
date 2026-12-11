@@ -147,13 +147,16 @@
   }
   #zoomCtl button#zLabel { font-size: 13px; min-width: 58px; border-left: 1px solid var(--grey-olive); border-right: 1px solid var(--grey-olive); }
   #zoomCtl button:hover { background: var(--grey-olive); }
-  .lg { display: inline; }
+  .lg, .txt { display: inline; }
+  .ico { display: none; }
   @media (max-width: 640px) {
-    #toolbar { padding: 8px 10px; gap: 8px; }
-    #toolbar .lg, #toolbar .hint { display: none; }
-    #toolbar button { padding: 10px 12px; }
-    #toolbar .right { gap: 10px; width: 100%; justify-content: space-between; margin-left: 0; }
-    #counter { font-size: 13px; }
+    #toolbar { padding: 6px 8px; gap: 6px; min-height: 0; }
+    #toolbar .lg, #toolbar .txt, #toolbar .hint { display: none; }
+    #toolbar .ico { display: inline; font-size: 17px; line-height: 1; }
+    #toolbar button { padding: 8px 11px; font-size: 13px; }
+    #toolbar #undoBtn, #toolbar #redoBtn { padding: 6px 12px; }
+    #toolbar .right { gap: 6px; width: 100%; margin-left: 0; }
+    #counter { flex: 1; font-size: 12px; min-width: 0; }
   }
   @media (pointer: coarse) {
     .details, .title, .note textarea { font-size: 16px; }
@@ -183,6 +186,8 @@
 <div id="toolbar">
   <button id="addBtn">+ <span class="lg">Add </span>card</button>
   <button id="addSpecialBtn">+ <span class="lg">Add </span>header<span class="lg"> card</span></button>
+  <button id="undoBtn" aria-label="Undo"><span class="txt">Undo</span><span class="ico">&#8630;</span></button>
+  <button id="redoBtn" aria-label="Redo"><span class="txt">Redo</span><span class="ico">&#8631;</span></button>
   <span class="hint">Tap the background to add a card. Drag it to pan. Pause a card under another to stack it.</span>
   <div class="right">
     <span id="counter"></span>
@@ -303,6 +308,7 @@
   }
 
   function removeNote(head, id) {
+    pushHistory();
     head.notes = (head.notes || []).filter(function (n) { return n.id !== id; });
     layout();
     save();
@@ -319,6 +325,7 @@
       var ta = document.createElement("textarea");
       ta.rows = 1;
       ta.value = n.text || "";
+      ta.addEventListener("focus", pushHistory);
       ta.addEventListener("input", function () { n.text = ta.value; growNote(ta); save(); });
       var del = document.createElement("button");
       del.className = "ndel";
@@ -336,6 +343,7 @@
     add.textContent = "+";
     add.title = "Add list note";
     add.addEventListener("click", function () {
+      pushHistory();
       head.notes = (head.notes || []).filter(function (n) { return (n.text || "").trim(); });
       head.notes.push({ id: uid(), text: "" });
       layout();
@@ -457,10 +465,65 @@
   }
 
   function updateCounter() {
-    var normal = cards.filter(function (c) { return !c.special; });
-    var inLists = normal.filter(function (c) { return c.above || nextOf(c); }).length;
-    counterEl.textContent = normal.length + (normal.length === 1 ? " card, " : " cards, ") + inLists + " in lists";
+    var total = cards.filter(function (c) { return !c.special; }).length;
+    var lists = getLists().length;
+    counterEl.textContent = total + (total === 1 ? " card, " : " cards, ") + lists + (lists === 1 ? " list" : " lists");
   }
+
+  /* ---------- undo ---------- */
+  var history = [];
+  function snap() {
+    return JSON.stringify(cards, function (k, v) { return (k.charAt(0) === "_") ? undefined : v; });
+  }
+  function pushHistory() {
+    var s = snap();
+    if (history.length && history[history.length - 1] === s) return;
+    history.push(s);
+    if (history.length > 60) history.shift();
+  }
+  function restoreState(str) {
+    Object.keys(els).forEach(function (id) { els[id].remove(); });
+    els = {};
+    Object.keys(noteWraps).forEach(function (id) { noteWraps[id].remove(); });
+    noteWraps = {};
+    cards = JSON.parse(str);
+    cards.forEach(render);
+    layout();
+    save();
+  }
+  var redoStack = [], restoredSnap = null;
+  function undo() {
+    var cur = snap(), prev = null;
+    while (history.length) {
+      var s = history.pop();
+      if (s !== cur) { prev = s; break; }
+    }
+    if (prev === null) { flash("Nothing to undo."); return; }
+    if (cur !== restoredSnap) redoStack = [];
+    redoStack.push(cur);
+    restoreState(prev);
+    restoredSnap = snap();
+  }
+  function redo() {
+    if (snap() !== restoredSnap) redoStack = [];
+    var next = redoStack.pop();
+    if (!next) { flash("Nothing to redo."); return; }
+    pushHistory();
+    restoreState(next);
+    restoredSnap = snap();
+  }
+  document.getElementById("undoBtn").addEventListener("click", undo);
+  document.getElementById("redoBtn").addEventListener("click", redo);
+  document.addEventListener("keydown", function (e) {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    var k = (e.key || "").toLowerCase();
+    var isUndo = k === "z" && !e.shiftKey, isRedo = (k === "z" && e.shiftKey) || k === "y";
+    if (!isUndo && !isRedo) return;
+    var a = document.activeElement;
+    if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA")) return;
+    e.preventDefault();
+    if (isUndo) undo(); else redo();
+  });
 
   /* ---------- stacking while dragging ---------- */
   var pendingKey = null, armedId = null, armTimer = null;
@@ -536,6 +599,7 @@
   var ro = (typeof ResizeObserver !== "undefined") ? new ResizeObserver(queueLayout) : null;
 
   function removeCard(data) {
+    pushHistory();
     var nxt = nextOf(data);
     if (nxt) {
       if (!data.above) { nxt.x = data.x; nxt.y = data.y; }
@@ -595,6 +659,7 @@
       b.textContent = "+";
       b.title = "Add text";
       b.addEventListener("click", function () {
+        pushHistory();
         data.text = data.text || "";
         showText(true);
       });
@@ -617,6 +682,7 @@
         autoGrow(ta);
       });
       ta.addEventListener("focus", function () {
+        pushHistory();
         ta.classList.remove("idle");
         autoGrow(ta);
       });
@@ -628,6 +694,7 @@
 
     if (typeof data.text === "string") showText(false); else showButton();
 
+    title.addEventListener("focus", pushHistory);
     title.addEventListener("input", function () { data.title = title.value; save(); });
 
     del.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
@@ -649,11 +716,9 @@
 
       function begin() {
         started = true;
+        pushHistory();
         if (data.above) {
           var cx = el.offsetLeft, cy = el.offsetTop;
-          var nxt = nextOf(data);
-          handOffNotes(data, nxt);
-          if (nxt) nxt.above = data.above;
           data.above = null;
           data.sec = false;
           data.x = cx;
@@ -706,6 +771,7 @@
   }
 
   function addCard(x, y, focusTitle, special) {
+    pushHistory();
     var data = { id: uid(), x: x, y: y, title: "", text: null, above: null, z: ++topZ };
     if (special) data.special = true;
     cards.push(data);
@@ -1080,9 +1146,14 @@
   var hintEl = document.querySelector(".hint");
   var hintText = hintEl.textContent;
   function flash(msg) {
-    hintEl.textContent = msg;
+    var hidden = getComputedStyle(hintEl).display === "none";
+    var target = hidden ? counterEl : hintEl;
+    target.textContent = msg;
     clearTimeout(flash._t);
-    flash._t = setTimeout(function () { hintEl.textContent = hintText; }, 4000);
+    flash._t = setTimeout(function () {
+      hintEl.textContent = hintText;
+      updateCounter();
+    }, 4000);
   }
 
   function parseSaved(text) {
@@ -1111,6 +1182,7 @@
     try {
       var obj = parseSaved(await file.text());
       if (!obj) { flash("No saved workspace found in that file."); return; }
+      pushHistory();
       Object.keys(els).forEach(function (id) { els[id].remove(); });
       els = {};
       Object.keys(noteWraps).forEach(function (id) { noteWraps[id].remove(); });
