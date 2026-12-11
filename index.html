@@ -106,7 +106,7 @@
   }
   .add-text:hover { background: var(--silver); color: var(--taupe); }
 
-  .listnotes { position: absolute; width: 240px; display: flex; flex-direction: column; gap: 6px; padding-top: 6px; }
+  .listnotes { position: absolute; width: 240px; display: flex; flex-direction: column; gap: 6px; padding: 6px 0; }
   .note {
     position: relative; display: flex; gap: 6px; align-items: flex-start;
     background: var(--parchment); border: 1px solid var(--grey-olive); border-radius: 6px; padding: 6px 24px 6px 8px;
@@ -346,7 +346,7 @@
     w.appendChild(add);
   }
 
-  function ensureNotes(head, chain, bottom) {
+  function ensureNotes(head, x, top, z) {
     var w = noteWraps[head.id];
     if (!w) {
       w = document.createElement("div");
@@ -356,9 +356,10 @@
     }
     var sig = (head.notes || []).map(function (n) { return n.id; }).join(",");
     if (w._sig !== sig) { buildNotes(head, w); w._sig = sig; }
-    w.style.left = head.x + "px";
-    w.style.top = bottom + "px";
-    w.style.zIndex = chain[chain.length - 1].z || 1;
+    w.style.left = x + "px";
+    w.style.top = top + "px";
+    w.style.zIndex = z || 1;
+    return w;
   }
 
   function headOf(c) {
@@ -366,12 +367,35 @@
     return c;
   }
 
+  // The card that starts the section a card belongs to (a list's own first card,
+  // or the first card of a list that was stacked under another one)
+  function secHeadOf(c) {
+    while (c.above && byId[c.above] && !c.sec) c = byId[c.above];
+    return c;
+  }
+
+  // A section head is going away: its notes stay with the list it is joining
+  function handOffNotes(data, nxt) {
+    var ns = data.notes || [];
+    data.notes = [];
+    if (!ns.length) return;
+    if (!data.above) {
+      if (nxt) nxt.notes = ns.concat(nxt.notes || []);
+    } else if (data.sec) {
+      var ph = secHeadOf(byId[data.above]);
+      ph.notes = (ph.notes || []).concat(ns);
+    }
+  }
+
   function pruneNotes() {
     index();
+    cards.forEach(function (c) { if (!c.above) c.sec = false; });
     cards.forEach(function (c) {
-      if (!c.notes || !c.notes.length) return;
-      var h = headOf(c);
-      if (h !== c) { h.notes = (h.notes || []).concat(c.notes); c.notes = []; }
+      if (c.above && !c.sec && c.notes && c.notes.length) {
+        var h = secHeadOf(c);
+        h.notes = (h.notes || []).concat(c.notes);
+        c.notes = [];
+      }
     });
     cards.filter(function (c) { return !c.above; }).forEach(function (h) {
       if (h.notes && h.notes.length && chainFrom(h).length < 2) h.notes = [];
@@ -392,22 +416,28 @@
     cards.filter(function (c) { return !c.above; }).forEach(function (h) {
       var chain = chainFrom(h);
       var y = h.y;
+      var sec = h;
+      function placeNotes(prevY) {
+        live[sec.id] = true;
+        var w = ensureNotes(sec, h.x, prevY + 1, sec.z);
+        return prevY + 1 + w.offsetHeight;
+      }
       chain.forEach(function (c, i) {
         var el = els[c.id];
         if (!el) return;
+        var secStart = i > 0 && c.sec;
+        if (secStart) { y = placeNotes(y); sec = c; }
+        var nextC = chain[i + 1];
         el.style.left = h.x + "px";
         el.style.top = y + "px";
-        el.classList.toggle("has-above", i > 0);
-        el.classList.toggle("has-below", i < chain.length - 1);
+        el.classList.toggle("has-above", i > 0 && !secStart);
+        el.classList.toggle("has-below", !!nextC && !nextC.sec);
         c._x = h.x;
         c._y = y;
         c._h = el.offsetHeight;
         y += el.offsetHeight - 1;
       });
-      if (chain.length >= 2) {
-        live[h.id] = true;
-        ensureNotes(h, chain, y + 1);
-      }
+      if (chain.length >= 2) placeNotes(y);
     });
     Object.keys(noteWraps).forEach(function (id) {
       if (!live[id]) { noteWraps[id].remove(); delete noteWraps[id]; }
@@ -442,35 +472,43 @@
     var best = null, bd = 1e9;
     cards.forEach(function (t) {
       if (inGroup[t.id] || t._y === undefined) return;
-      var ddx = Math.abs(head.x - t._x);
-      var ddy = Math.abs(head.y - (t._y + t._h - 1));
-      if (ddx < 110 && ddy < 36) {
-        var d = ddx + ddy * 2;
-        if (d < bd) { bd = d; best = t; }
+      var zones = [t._y + t._h - 1];
+      if (!nextOf(t)) {
+        var w = noteWraps[secHeadOf(t).id];
+        if (w) zones.push(w.offsetTop + w.offsetHeight);
       }
+      var ddx = Math.abs(head.x - t._x);
+      if (ddx >= 120) return;
+      zones.forEach(function (zy, zi) {
+        var ddy = Math.abs(head.y - zy);
+        if (ddy < 44) {
+          var d = ddx + ddy * 2;
+          if (d < bd) { bd = d; best = { card: t, x: t._x, y: zy, key: t.id + ":" + zi }; }
+        }
+      });
     });
     return best;
   }
 
-  function showIndicator(t, armed) {
+  function showIndicator(c, armed) {
     indicator.style.display = "block";
-    indicator.style.left = t._x + "px";
-    indicator.style.top = (t._y + t._h - 1) + "px";
+    indicator.style.left = c.x + "px";
+    indicator.style.top = c.y + "px";
     indicator.style.zIndex = topZ + 5;
     indicator.classList.toggle("armed", !!armed);
   }
 
-  function setCandidate(t) {
-    var key = t ? t.id : null;
+  function setCandidate(c) {
+    var key = c ? c.key : null;
     if (key === pendingKey) return;
     clearTimeout(armTimer);
     armedId = null;
     pendingKey = key;
-    if (!t) { indicator.style.display = "none"; return; }
-    showIndicator(t, false);
+    if (!c) { indicator.style.display = "none"; return; }
+    showIndicator(c, false);
     armTimer = setTimeout(function () {
-      armedId = t.id;
-      showIndicator(t, true);
+      armedId = c.card.id;
+      showIndicator(c, true);
     }, 400);
   }
 
@@ -483,11 +521,7 @@
 
   function combine(group, target) {
     var head = group[0], tail = group[group.length - 1];
-    if (head.notes && head.notes.length) {
-      var th = headOf(target);
-      th.notes = (th.notes || []).concat(head.notes);
-      head.notes = [];
-    }
+    if (group.length >= 2 || (head.notes && head.notes.length)) head.sec = true;
     var nxt = nextOf(target);
     if (nxt && group.indexOf(nxt) === -1) nxt.above = tail.id;
     head.above = target.id;
@@ -504,7 +538,8 @@
   function removeCard(data) {
     var nxt = nextOf(data);
     if (nxt) {
-      if (!data.above) { nxt.x = data.x; nxt.y = data.y; nxt.notes = data.notes || []; }
+      if (!data.above) { nxt.x = data.x; nxt.y = data.y; }
+      handOffNotes(data, nxt);
       nxt.above = data.above || null;
     }
     cards = cards.filter(function (c) { return c.id !== data.id; });
@@ -617,8 +652,10 @@
         if (data.above) {
           var cx = el.offsetLeft, cy = el.offsetTop;
           var nxt = nextOf(data);
+          handOffNotes(data, nxt);
           if (nxt) nxt.above = data.above;
           data.above = null;
+          data.sec = false;
           data.x = cx;
           data.y = cy;
         }
@@ -854,13 +891,37 @@
       probe.font = "500 " + S + "px " + FONT;
       var numW = probe.measureText("00.").width + S * 0.4;
       list.items.forEach(function (it) {
+        if (it.noteGroup) {
+          var nS = Math.round(S * 0.8);
+          f = "400 " + nS + "px " + FONT;
+          probe.font = f;
+          var bw = probe.measureText("\u2022").width + nS * 0.7;
+          it.noteGroup.forEach(function (t, ni) {
+            wrap(t.trim(), f, cw - bw).forEach(function (line, i) {
+              rows.push({
+                t: line, f: f, c: o.ink, x: m + bw, h: Math.round(nS * 1.35),
+                gap: i ? 0 : (ni === 0 ? Math.round(S * 0.9) : Math.round(S * 0.3)),
+                num: i ? null : "\u2022", numX: m
+              });
+            });
+          });
+          return;
+        }
         var ttl = (it.title || "").trim() || "Untitled", det = (it.text || "").trim();
-        if (it.special) {
+        if (it.special || it.sec) {
+          n = 0;
           var hS = Math.round(S * 1.1);
           f = "700 " + hS + "px " + FONT;
           wrap(ttl, f, cw).forEach(function (t, i) {
             rows.push({ t: t, f: f, c: o.ink, x: m, h: Math.round(hS * 1.25), gap: i ? 0 : Math.round(S * 0.9) });
           });
+          if (it.sec && det) {
+            var sS = Math.round(S * 0.7);
+            f = "400 " + sS + "px " + FONT;
+            wrap(det, f, cw).forEach(function (t, i) {
+              rows.push({ t: t, f: f, c: o.soft, x: m, h: Math.round(sS * 1.35), gap: i ? 0 : Math.round(S * 0.15) });
+            });
+          }
           return;
         }
         n++;
@@ -876,21 +937,6 @@
           });
         }
       });
-      if (list.notes && list.notes.length) {
-        var nS = Math.round(S * 0.8);
-        f = "400 " + nS + "px " + FONT;
-        probe.font = f;
-        var bw = probe.measureText("\u2022").width + nS * 0.7;
-        list.notes.forEach(function (t, ni) {
-          wrap(t.trim(), f, cw - bw).forEach(function (line, i) {
-            rows.push({
-              t: line, f: f, c: o.ink, x: m + bw, h: Math.round(nS * 1.35),
-              gap: i ? 0 : (ni === 0 ? Math.round(S * 0.9) : Math.round(S * 0.3)),
-              num: i ? null : "\u2022", numX: m
-            });
-          });
-        });
-      }
       return rows;
     }
 
@@ -1012,12 +1058,17 @@
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   function listData(chain) {
-    return {
-      title: chain[0].title,
-      sub: chain[0].text,
-      notes: (chain[0].notes || []).map(function (n) { return n.text || ""; }).filter(function (t) { return t.trim(); }),
-      items: chain.slice(1)
-    };
+    var items = [], cur = chain[0];
+    function flush(head) {
+      var ns = (head.notes || []).map(function (n) { return n.text || ""; }).filter(function (t) { return t.trim(); });
+      if (ns.length) items.push({ noteGroup: ns });
+    }
+    chain.slice(1).forEach(function (c) {
+      if (c.sec) { flush(cur); cur = c; }
+      items.push(c);
+    });
+    flush(cur);
+    return { title: chain[0].title, sub: chain[0].text, items: items };
   }
 
   var toolbar = document.getElementById("toolbar");
