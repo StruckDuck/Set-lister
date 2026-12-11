@@ -150,13 +150,13 @@
   .lg, .txt { display: inline; }
   .ico { display: none; }
   @media (max-width: 640px) {
-    #toolbar { padding: 6px 8px; gap: 6px; min-height: 0; }
+    #toolbar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 6px 8px 8px; min-height: 0; align-items: stretch; }
     #toolbar .lg, #toolbar .txt, #toolbar .hint { display: none; }
-    #toolbar .ico { display: inline; font-size: 17px; line-height: 1; }
-    #toolbar button { padding: 8px 11px; font-size: 13px; }
-    #toolbar #undoBtn, #toolbar #redoBtn { padding: 6px 12px; }
-    #toolbar .right { gap: 6px; width: 100%; margin-left: 0; }
-    #counter { flex: 1; font-size: 12px; min-width: 0; }
+    #toolbar .ico { display: inline; font-size: 18px; line-height: 1; }
+    #toolbar .right { display: contents; }
+    #toolbar button { width: 100%; padding: 8px 4px; font-size: 13px; }
+    #counter { order: -1; grid-column: 1 / -1; text-align: center; font-size: 12px; opacity: .85; padding: 2px 0; }
+    #importBtn, #exportBtn { grid-column: span 2; }
   }
   @media (pointer: coarse) {
     .details, .title, .note textarea { font-size: 16px; }
