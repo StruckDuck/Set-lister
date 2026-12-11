@@ -138,7 +138,7 @@
   }
 
   #modal { position: fixed; inset: 0; z-index: 200000; background: rgba(70,63,58,.6); display: flex; align-items: center; justify-content: center; }
-  #modal[hidden], #scopeSet[hidden] { display: none; }
+  #modal[hidden], #scopeSet[hidden], #shareNow[hidden] { display: none; }
   #modal .box {
     background: var(--parchment); color: var(--taupe); border-radius: 10px; padding: 20px 22px;
     width: 380px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); overflow: auto;
@@ -199,6 +199,7 @@
     <p class="err" id="exportErr"></p>
     <div class="actions">
       <button id="cancelExport">Cancel</button>
+      <button id="shareNow" class="go" hidden>Save to gallery</button>
       <button id="doExport" class="go">Export</button>
     </div>
   </div>
@@ -942,6 +943,18 @@
   var pickBox = document.getElementById("pickList");
   var errEl = document.getElementById("exportErr");
   var currentLists = [];
+  var pendingShare = null;
+  var shareBtn = document.getElementById("shareNow");
+  shareBtn.addEventListener("click", async function () {
+    if (!pendingShare) return;
+    try {
+      await navigator.share({ files: pendingShare });
+      shareBtn.hidden = true;
+      modal.hidden = true;
+    } catch (e) {
+      if (!e || e.name !== "AbortError") errEl.textContent = "Couldn't open the share sheet. Try again.";
+    }
+  });
 
   function radioVal(name) { return document.querySelector('input[name="' + name + '"]:checked').value; }
 
@@ -967,6 +980,8 @@
       pickBox.appendChild(lab);
     });
     errEl.textContent = "";
+    shareBtn.hidden = true;
+    pendingShare = null;
     modal.hidden = false;
   });
 
@@ -1003,7 +1018,7 @@
     btn.disabled = true;
     try {
       if (fmt === "jpg") {
-        var used = {};
+        var used = {}, outFiles = [];
         for (var i = 0; i < chosen.length; i++) {
           var ld = listData(chosen[i]);
           var canv = renderList(ld, 1080, 1920, { bg: "#f4f3ee", ink: "#463f3a", soft: "#8a817c", rule: "#e0afa0", max: 58, min: 34 });
@@ -1012,9 +1027,28 @@
           if (used[base] > 1) base += " " + used[base];
           for (var p = 0; p < canv.length; p++) {
             var blob = await toJpegBlob(canv[p]);
-            download(blob, base + (canv.length > 1 ? " page " + (p + 1) : "") + ".jpg");
+            outFiles.push({ blob: blob, name: base + (canv.length > 1 ? " page " + (p + 1) : "") + ".jpg" });
+          }
+        }
+        var files = outFiles.map(function (f) { return new File([f.blob], f.name, { type: "image/jpeg" }); });
+        var coarse = window.matchMedia && matchMedia("(pointer: coarse)").matches;
+        if (coarse && navigator.canShare && navigator.canShare({ files: files })) {
+          pendingShare = files;
+          try {
+            await navigator.share({ files: files });
+            modal.hidden = true;
+          } catch (e) {
+            if (!e || e.name !== "AbortError") {
+              errEl.textContent = "Tap Save to gallery to finish.";
+              shareBtn.hidden = false;
+            }
+          }
+        } else {
+          for (var f = 0; f < outFiles.length; f++) {
+            download(outFiles[f].blob, outFiles[f].name);
             await sleep(350);
           }
+          modal.hidden = true;
         }
       } else {
         var pages = [];
@@ -1028,8 +1062,8 @@
         }
         var name = chosen.length === 1 ? safeName(listData(chosen[0]).title, "Set list") : "Set lists";
         download(buildPdf(pages), name + ".pdf");
+        modal.hidden = true;
       }
-      modal.hidden = true;
     } catch (e) {
       errEl.textContent = "Export failed. Try again.";
     }
