@@ -156,7 +156,7 @@
     #toolbar .right { display: contents; }
     #toolbar button { width: 100%; padding: 8px 4px; font-size: 13px; }
     #counter { order: -1; grid-column: 1 / -1; text-align: center; font-size: 12px; opacity: .85; padding: 2px 0; }
-    #importBtn, #exportBtn { grid-column: span 2; }
+    #exportBtn { grid-column: 1 / -1; }
   }
   @media (pointer: coarse) {
     .details, .title, .note textarea { font-size: 16px; }
@@ -176,7 +176,22 @@
   #pickList { margin: 4px 0 0 22px; }
   #pickList[hidden] { display: none; }
   #modal .err { color: #a3392b; font-size: 13px; min-height: 18px; margin: 0 0 8px; }
-  #modal .actions { display: flex; justify-content: flex-end; gap: 8px; }
+  #modal .tabs { display: flex; gap: 6px; margin: 0 0 14px; }
+  #modal .tabs button { flex: 1; border: 0; border-radius: 6px; padding: 7px 4px; font-weight: 600; font-size: 13px; cursor: pointer; background: var(--silver); color: var(--taupe); }
+  #modal .tabs button.on { background: var(--taupe); color: var(--parchment); }
+  #modal .panel[hidden] { display: none; }
+  #modal .sub { font-size: 13px; color: var(--grey-olive); margin: 0 0 10px; }
+  #modal .wide { width: 100%; border: 0; border-radius: 6px; padding: 9px 14px; font-weight: 600; font-size: 14px; cursor: pointer; background: var(--taupe); color: var(--parchment); }
+  #presetList { margin: 0 0 14px; }
+  #presetList .none { font-size: 13px; color: var(--grey-olive); }
+  .preset { border: 1px solid var(--silver); border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; background: #fff8; }
+  .preset .pname { font-weight: 600; font-size: 14px; word-break: break-word; }
+  .preset .pmeta { font-size: 12px; color: var(--grey-olive); margin-bottom: 6px; }
+  .preset input[type=text], #presetName { width: 100%; box-sizing: border-box; font: inherit; font-size: 16px; padding: 6px 8px; border: 1px solid var(--grey-olive); border-radius: 6px; background: var(--parchment); color: var(--taupe); }
+  .preset .pbtns { display: flex; flex-wrap: wrap; gap: 6px; }
+  .preset .pbtns button { border: 0; border-radius: 6px; padding: 6px 10px; font-weight: 600; font-size: 13px; cursor: pointer; background: var(--silver); color: var(--taupe); }
+  .preset .pbtns button.warn { background: #a3392b; color: #fff; }
+  #modal .actions {  display: flex; justify-content: flex-end; gap: 8px; }
   #modal .actions button { border: 0; border-radius: 6px; padding: 8px 14px; font-weight: 600; font-size: 14px; cursor: pointer; background: var(--silver); color: var(--taupe); }
   #modal .actions button.go { background: var(--taupe); color: var(--parchment); }
 </style>
@@ -191,8 +206,7 @@
   <span class="hint">Tap the background to add a card. Drag it to pan. Pause a card under another to stack it.</span>
   <div class="right">
     <span id="counter"></span>
-    <button id="importBtn">Import<span class="lg"> workspace</span></button>
-    <button id="exportBtn">Export</button>
+    <button id="exportBtn">Export / Import</button>
   </div>
 </div>
 
@@ -210,23 +224,50 @@
 
 <div id="modal" hidden>
   <div class="box">
-    <h2>Export lists</h2>
-    <fieldset>
-      <legend>Format</legend>
-      <label><input type="radio" name="fmt" value="pdf" checked> PDF (one file, letter pages)</label>
-      <label><input type="radio" name="fmt" value="jpg"> JPG (one 9:16 vertical image per list)</label>
-      <label><input type="radio" name="fmt" value="lock"> Lock screen wallpaper (JPG, list starts under the clock)</label>
-      <label><input type="radio" name="fmt" value="ws"> Workspace file (everything, to import on another device)</label>
-    </fieldset>
-    <fieldset id="scopeSet">
-      <legend>Lists</legend>
-      <label><input type="radio" name="scope" value="all" checked> All lists</label>
-      <label><input type="radio" name="scope" value="pick"> Choose lists</label>
-      <div id="pickList" hidden></div>
-    </fieldset>
+    <h2>Export / Import</h2>
+    <div class="tabs">
+      <button type="button" data-tab="tabExport" class="on">Export</button>
+      <button type="button" data-tab="tabImport">Import</button>
+      <button type="button" data-tab="tabPresets">Presets</button>
+    </div>
+
+    <div class="panel" id="tabExport">
+      <fieldset>
+        <legend>Format</legend>
+        <label><input type="radio" name="fmt" value="pdf" checked> PDF (one file, letter pages)</label>
+        <label><input type="radio" name="fmt" value="jpg"> JPG (one 9:16 vertical image per list)</label>
+        <label><input type="radio" name="fmt" value="lock"> Lock screen wallpaper (JPG, list starts under the clock)</label>
+        <label><input type="radio" name="fmt" value="ws"> Workspace file (everything, to import on another device)</label>
+      </fieldset>
+      <fieldset id="scopeSet">
+        <legend>Lists</legend>
+        <label><input type="radio" name="scope" value="all" checked> All lists</label>
+        <label><input type="radio" name="scope" value="pick"> Choose lists</label>
+        <div id="pickList" hidden></div>
+      </fieldset>
+    </div>
+
+    <div class="panel" id="tabImport" hidden>
+      <p class="sub">Pick a workspace file (.json) or an old saved index.html. It replaces what is on the workspace now. Undo brings it back.</p>
+      <button type="button" class="wide" id="importBtn">Choose file to import</button>
+    </div>
+
+    <div class="panel" id="tabPresets" hidden>
+      <fieldset>
+        <legend>Saved presets</legend>
+        <div id="presetList"></div>
+      </fieldset>
+      <fieldset>
+        <legend>Save a new preset</legend>
+        <input type="text" id="presetName" placeholder="Preset name" maxlength="60">
+        <div id="presetPick"></div>
+        <button type="button" class="wide" id="savePreset" style="margin-top:8px">Save preset</button>
+      </fieldset>
+    </div>
+
     <p class="err" id="exportErr"></p>
     <div class="actions">
-      <button id="cancelExport">Cancel</button>
+      <button id="cancelExport">Close</button>
       <button id="shareNow" class="go" hidden>Save to gallery</button>
       <button id="doExport" class="go">Export</button>
     </div>
@@ -1210,6 +1251,7 @@
       viewport.scrollLeft = obj.scrollX || 0;
       viewport.scrollTop = obj.scrollY || 0;
       save();
+      modal.hidden = true;
       flash("Workspace imported (" + cards.length + " cards).");
     } catch (e) {
       flash("Couldn't read that file.");
@@ -1259,8 +1301,204 @@
     errEl.textContent = "";
     shareBtn.hidden = true;
     pendingShare = null;
+    showTab("tabExport");
     modal.hidden = false;
   });
+
+  /* ---------- tabs ---------- */
+  function showTab(id) {
+    Array.prototype.forEach.call(document.querySelectorAll("#modal .tabs button"), function (b) {
+      b.classList.toggle("on", b.getAttribute("data-tab") === id);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("#modal .panel"), function (p) { p.hidden = p.id !== id; });
+    document.getElementById("doExport").hidden = id !== "tabExport";
+    if (id !== "tabExport") shareBtn.hidden = true;
+    errEl.textContent = "";
+    if (id === "tabPresets") { renderPresets(); renderPresetPick(); }
+  }
+  Array.prototype.forEach.call(document.querySelectorAll("#modal .tabs button"), function (b) {
+    b.addEventListener("click", function () { showTab(b.getAttribute("data-tab")); });
+  });
+
+  /* ---------- presets ---------- */
+  var PRESET_KEY = "card-workspace-presets-v1";
+  function loadPresets() {
+    try { var a = JSON.parse(localStorage.getItem(PRESET_KEY) || "[]"); return Array.isArray(a) ? a : []; }
+    catch (e) { return []; }
+  }
+  function storePresets(a) {
+    try { localStorage.setItem(PRESET_KEY, JSON.stringify(a)); return true; }
+    catch (e) { errEl.textContent = "Couldn't save. Browser storage is full or blocked."; return false; }
+  }
+  function clean(k, v) { return (k.charAt(0) === "_") ? undefined : v; }
+  var presetPickBox = document.getElementById("presetPick");
+  var presetListEl = document.getElementById("presetList");
+  var presetNameEl = document.getElementById("presetName");
+
+  function looseCards() {
+    index();
+    return cards.filter(function (c) { return !c.above && !nextOf(c); });
+  }
+  function renderPresetPick() {
+    presetPickBox.innerHTML = "";
+    var lists = getLists();
+    var loose = looseCards();
+    function add(label, value, checked) {
+      var lab = document.createElement("label");
+      var cb = document.createElement("input");
+      cb.type = "checkbox"; cb.checked = checked; cb.value = value;
+      lab.appendChild(cb);
+      lab.appendChild(document.createTextNode(" " + label));
+      presetPickBox.appendChild(lab);
+    }
+    if (!lists.length && !loose.length) {
+      presetPickBox.innerHTML = '<p class="sub">Nothing on the workspace to save yet.</p>';
+      return;
+    }
+    if (loose.length) add("Loose cards (" + loose.length + ")", "loose", true);
+    lists.forEach(function (chain, i) {
+      add(((chain[0].title || "").trim() || "Untitled list") + " (" + (chain.length - 1) + ")", String(i), true);
+    });
+  }
+
+  document.getElementById("savePreset").addEventListener("click", function () {
+    var name = presetNameEl.value.trim();
+    var boxes = presetPickBox.querySelectorAll("input:checked");
+    if (!boxes.length) { errEl.textContent = "Tick at least one thing to save."; return; }
+    if (!name) { errEl.textContent = "Give the preset a name."; return; }
+    var lists = getLists();
+    var chosen = [];
+    Array.prototype.forEach.call(boxes, function (cb) {
+      if (cb.value === "loose") chosen = chosen.concat(looseCards());
+      else chosen = chosen.concat(lists[+cb.value]);
+    });
+    var copy = JSON.parse(JSON.stringify(chosen, clean));
+    var all = loadPresets();
+    all.push({ id: uid(), name: name, cards: copy, savedAt: Date.now() });
+    if (!storePresets(all)) return;
+    presetNameEl.value = "";
+    errEl.textContent = "";
+    renderPresets();
+    flash("Preset saved.");
+  });
+
+  function presetCounts(pr) {
+    var n = pr.cards.filter(function (c) { return !c.special; }).length;
+    return n + (n === 1 ? " card" : " cards");
+  }
+
+  function renderPresets() {
+    var all = loadPresets();
+    presetListEl.innerHTML = "";
+    if (!all.length) {
+      presetListEl.innerHTML = '<div class="none">No presets yet.</div>';
+      return;
+    }
+    all.forEach(function (pr) {
+      var row = document.createElement("div");
+      row.className = "preset";
+      var nm = document.createElement("div");
+      nm.className = "pname";
+      nm.textContent = pr.name;
+      var meta = document.createElement("div");
+      meta.className = "pmeta";
+      meta.textContent = presetCounts(pr);
+      var btns = document.createElement("div");
+      btns.className = "pbtns";
+      function btn(label, fn) {
+        var b = document.createElement("button");
+        b.type = "button"; b.textContent = label;
+        b.addEventListener("click", function () { fn(b); });
+        btns.appendChild(b);
+        return b;
+      }
+      btn("Edit", function () { loadPresetIntoWorkspace(pr); });
+      btn("Rename", function () {
+        var inp = document.createElement("input");
+        inp.type = "text"; inp.value = pr.name; inp.maxLength = 60;
+        row.replaceChild(inp, nm);
+        inp.focus(); inp.select();
+        var done = false;
+        function commit(keep) {
+          if (done) return; done = true;
+          var v = inp.value.trim();
+          if (keep && v && v !== pr.name) {
+            var cur = loadPresets();
+            cur.forEach(function (x) { if (x.id === pr.id) x.name = v; });
+            storePresets(cur);
+          }
+          renderPresets();
+        }
+        inp.addEventListener("keydown", function (e) {
+          if (e.key === "Enter") commit(true);
+          else if (e.key === "Escape") commit(false);
+        });
+        inp.addEventListener("blur", function () { commit(true); });
+      });
+      btn("Copy cards", function () { copyPresetCards(pr); });
+      var del = btn("Delete", function (b) {
+        if (b.className !== "warn") {
+          b.className = "warn"; b.textContent = "Tap again";
+          clearTimeout(b._t);
+          b._t = setTimeout(function () { b.className = ""; b.textContent = "Delete"; }, 3000);
+          return;
+        }
+        storePresets(loadPresets().filter(function (x) { return x.id !== pr.id; }));
+        renderPresets();
+      });
+      row.appendChild(nm); row.appendChild(meta); row.appendChild(btns);
+      presetListEl.appendChild(row);
+    });
+  }
+
+  function replaceWorkspace(newCards, msg) {
+    pushHistory();
+    restoreState(JSON.stringify(newCards));
+    var minX = 1e9, minY = 1e9;
+    cards.forEach(function (c) { if (!c.above) { minX = Math.min(minX, c.x); minY = Math.min(minY, c.y); } });
+    if (minX === 1e9) { minX = 0; minY = 0; }
+    viewport.scrollLeft = Math.max(0, (minX - 40) * scale);
+    viewport.scrollTop = Math.max(0, (minY - 40) * scale);
+    save();
+    modal.hidden = true;
+    flash(msg);
+  }
+
+  function loadPresetIntoWorkspace(pr) {
+    var fresh = JSON.parse(JSON.stringify(pr.cards));
+    var z = 0;
+    fresh.forEach(function (c) { c.z = ++z; });
+    replaceWorkspace(fresh, "Loaded preset \u201c" + pr.name + "\u201d.");
+  }
+
+  function copyPresetCards(pr) {
+    // preset cards in reading order: lists left to right (top to bottom within each), then loose cards
+    var byId2 = {};
+    pr.cards.forEach(function (c) { byId2[c.id] = c; });
+    var heads = pr.cards.filter(function (c) { return !c.above; });
+    heads.sort(function (a, b) { return (a.x - b.x) || (a.y - b.y); });
+    var ordered = [];
+    heads.forEach(function (h) {
+      var cur = h, guard = 0;
+      while (cur && guard++ < 5000) {
+        ordered.push(cur);
+        var nxt = null;
+        for (var i = 0; i < pr.cards.length; i++) if (pr.cards[i].above === cur.id) { nxt = pr.cards[i]; break; }
+        cur = nxt;
+      }
+    });
+    var normal = ordered.filter(function (c) { return !c.special; });
+    if (!normal.length) { errEl.textContent = "That preset has no normal cards."; return; }
+    var perRow = 6, gapX = 270, gapY = 150;
+    var out = normal.map(function (c, i) {
+      return {
+        id: uid(), x: 60 + (i % perRow) * gapX, y: 60 + Math.floor(i / perRow) * gapY,
+        title: c.title || "", text: c.text == null ? null : c.text,
+        above: null, z: i + 1
+      };
+    });
+    replaceWorkspace(out, "Copied " + out.length + (out.length === 1 ? " card" : " cards") + " from \u201c" + pr.name + "\u201d.");
+  }
 
   function syncScope() {
     document.getElementById("scopeSet").hidden = radioVal("fmt") === "ws";
